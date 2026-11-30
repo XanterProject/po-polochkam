@@ -38,11 +38,14 @@ def web_dir(tmp_path):
     return str(d)
 
 
+ORIGIN = "http://127.0.0.1:8765"  # страница, отданная этим сервером (порт по умолчанию)
+
+
 @pytest.fixture
 def make_client(tmp_path, web_dir, shell):
-    def _make(start_scanner=False):
+    def _make(start_scanner=False, headers=None):
         app = create_app(str(tmp_path / "state.db"), web_dir, shell=shell, start_scanner=start_scanner)
-        return TestClient(app)
+        return TestClient(app, headers={"origin": ORIGIN} if headers is None else headers)
 
     return _make
 
@@ -538,5 +541,126 @@ def test_scan_brake_broadcasts_error(make_client, monkeypatch):
                 "Сканирование пропустило удаление 77 меток: слишком много файлов "
                 "пропало сразу. Проверьте доступность шары."]
             assert "req" not in errors[0]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def _until_marker(ws, req=999):
+    """Шлёт заведомо ошибочный запрос и собирает всё, что пришло до ответа на него."""
+    ws.send_json({"type": "nope", "req": req})
+    seen = []
+    while True:
+        m = ws.receive_json()
+        if m["type"] == "error" and m.get("req") == req:
+            return seen
+        seen.append(m)
+
+
+def test_ws_rejects_foreign_and_missing_origin(make_client):
+    from starlette.websockets import WebSocketDisconnect
+
+    for headers in ({}, {"origin": "http://evil.example"}, {"origin": "http://127.0.0.1:9999"},
+                    {"origin": "null"}):
+        with make_client(headers=headers) as c:
+            with pytest.raises(WebSocketDisconnect):
+                with c.websocket_connect("/ws") as ws:
+                    ws.receive_json()
+            assert c.app.state.hub.clients == set()
+    for origin in ("http://127.0.0.1:8765", "http://localhost:8765"):
+        with make_client(headers={"origin": origin}) as c:
+            with c.websocket_connect("/ws") as ws:
+                assert ws.receive_json()["type"] == "snapshot"
+
+
+def test_ws_origin_follows_configured_port(tmp_path, web_dir, shell):
+    from starlette.websockets import WebSocketDisconnect
+
+    app = create_app(str(tmp_path / "p.db"), web_dir, shell=shell, start_scanner=False, port=5555)
+    with TestClient(app, headers={"origin": "http://localhost:5555"}) as c:
+        with c.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+    with TestClient(app, headers={"origin": ORIGIN}) as c:
+        with pytest.raises(WebSocketDisconnect):
+            with c.websocket_connect("/ws") as ws:
+                ws.receive_json()
+
+
+def test_no_resume_available_for_client_connecting_during_apply(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    real = applier.execute
+
+    def slow_execute(*a, **k):
+        started.set()
+        release.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(applier, "execute", slow_execute)
+    with make_client() as c:
+        a, _ = connect(c)
+        try:
+            a.send_json({"type": "settings.set", "destination": str(tmp_path / "dest")})
+            recv_type(a, "patch")
+            a.send_json({"type": "apply.run", "req": 1, "token": preview_token(a)})
+            assert started.wait(10)
+            assert applier.pending_run(c.app.state.hub.conn) is not None  # запуск в журнале — «running»
+            b, _ = connect(c)
+            try:
+                assert [m["type"] for m in _until_marker(b)] == []
+            finally:
+                b.__exit__(None, None, None)
+            release.set()
+            recv_type(a, "apply_result")
+        finally:
+            release.set()
+            a.__exit__(None, None, None)
+
+
+def test_apply_progress_broadcast_and_throttled(make_client, monkeypatch, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    for n in ("a.txt", "b.txt", "c.txt"):
+        (src / n).write_text(n, encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
+            recv_type(ws, "ack")
+            snap = recv_type(ws, "snapshot")
+            assert len(snap["files"]) == 3
+            ws.send_json({"type": "apply.run", "req": 2, "token": preview_token(ws)})
+            msgs = []
+            while True:
+                m = ws.receive_json()
+                if m["type"] == "apply_result":
+                    break
+                msgs.append(m)
+            prog = [m for m in msgs if m["type"] == "apply_progress"]
+            assert prog and prog[-1] == {"type": "apply_progress", "done": 3, "total": 3}  # 3 перемещения
+        finally:
+            ws.__exit__(None, None, None)
+
+    # частые вызовы прореживаются (не чаще 5 в секунду), последний — всегда
+    real = applier.execute
+
+    def chatty(conn, run_id, fs, on_progress=None, log_dir=None):
+        for i in range(1, 201):
+            on_progress(i, 200)
+        return real(conn, run_id, fs, log_dir=log_dir)
+
+    monkeypatch.setattr(applier, "execute", chatty)
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "apply.run", "req": 3, "token": preview_token(ws)})
+            msgs = []
+            while True:
+                m = ws.receive_json()
+                if m["type"] == "apply_result":
+                    break
+                msgs.append(m)
+            prog = [m for m in msgs if m["type"] == "apply_progress"]
+            assert 1 <= len(prog) <= 3, prog
+            assert prog[-1] == {"type": "apply_progress", "done": 200, "total": 200}
         finally:
             ws.__exit__(None, None, None)

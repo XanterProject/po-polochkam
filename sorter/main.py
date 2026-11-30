@@ -47,7 +47,7 @@ def main() -> int:
     if running_instance():
         webbrowser.open(URL)
         return 0
-    app = create_app(db_path(), web_dir())
+    app = create_app(db_path(), web_dir(), port=PORT)
     threading.Thread(target=_open_when_ready, daemon=True).start()
     try:
         uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

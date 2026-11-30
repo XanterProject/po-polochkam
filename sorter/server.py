@@ -7,6 +7,7 @@ import logging
 import ntpath
 import os
 import sqlite3
+import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse
@@ -28,6 +29,8 @@ PENDING_RUN = "Сначала продолжите или отмените пр�
 SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
 SCAN_BRAKE = ("Сканирование пропустило удаление {n} меток: слишком много файлов пропало сразу. "
               "Проверьте доступность шары.")
+DEFAULT_PORT = 8765
+PROGRESS_INTERVAL = 0.2  # apply_progress не чаще 5 раз в секунду
 
 
 def to_unc(path: str) -> str:
@@ -170,12 +173,22 @@ class Hub:
         """make_run(conn) -> run_id; выполняется в потоке. Блокирует мутации и сканы.
         Клиент ВСЕГДА получает apply_result: при сбое — с полем error."""
         holder: dict = {}
+        last = {"t": None}
+
+        def on_progress(done: int, total: int) -> None:
+            # не чаще PROGRESS_INTERVAL; первое и последнее сообщение — всегда
+            now = time.monotonic()
+            if done < total and last["t"] is not None and now - last["t"] < PROGRESS_INTERVAL:
+                return
+            last["t"] = now
+            self.broadcast_threadsafe({"type": "apply_progress", "done": done, "total": total})
 
         def work():
             conn = db.connect(self.db_path)
             try:
                 holder["run_id"] = make_run(conn)
-                return applier.execute(conn, holder["run_id"], applier.RealFs(), log_dir=self.log_dir)
+                return applier.execute(conn, holder["run_id"], applier.RealFs(),
+                                       on_progress=on_progress, log_dir=self.log_dir)
             finally:
                 conn.close()
 
@@ -372,8 +385,12 @@ class Hub:
             await err(f"Внутренняя ошибка: {e}")
 
 
-def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bool = True) -> FastAPI:
+def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bool = True,
+               port: int = DEFAULT_PORT) -> FastAPI:
     hub = Hub(db_path, shell)
+    # WebSocket управляет файлами: подключаться может только страница, отданная этим
+    # сервером. Без проверки Origin любой открытый в браузере сайт мог бы слать команды.
+    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -397,11 +414,17 @@ def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bo
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
+        origin = ws.headers.get("origin")
+        if origin not in allowed_origins:
+            log.warning("WebSocket отклонён: Origin %r", origin)
+            await ws.close(code=1008)
+            return
         await ws.accept()
         hub.clients.add(ws)
         try:
             await hub.send(ws, hub.snapshot_msg())
-            pend = applier.pending_run(hub.conn)
+            # во время применения запуск в журнале «running», но он не прерван
+            pend = None if hub.applying else applier.pending_run(hub.conn)
             if pend:
                 await hub.send(ws, {"type": "resume_available", "run_id": pend[0], "remaining": pend[1]})
             while True:

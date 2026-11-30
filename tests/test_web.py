@@ -27,8 +27,8 @@ def _free_port():
 
 
 def _serve(db_path, **kw):
-    app = create_app(db_path, WEB_DIR, start_scanner=False, **kw)
-    port = _free_port()
+    port = _free_port()  # порт нужен до create_app: по нему сервер проверяет Origin
+    app = create_app(db_path, WEB_DIR, start_scanner=False, port=port, **kw)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
