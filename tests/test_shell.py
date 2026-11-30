@@ -37,3 +37,98 @@ def test_missing_path_raises(tmp_path, fn):
 
     with pytest.raises(FileNotFoundError):
         getattr(shell, fn)(str(tmp_path / "нет такого.txt"))
+
+
+def test_reveal_command_string(tmp_path, monkeypatch):
+    import subprocess
+
+    from sorter import shell
+
+    f = tmp_path / "папка с пробелом" / "файл 1.txt"
+    f.parent.mkdir()
+    f.write_text("x")
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: calls.append((a, k)))
+    shell.reveal(str(f))
+    assert calls[0][0] == (f'explorer /select,"{os.path.normpath(str(f))}"',)
+
+
+def test_open_file_calls_startfile(tmp_path, monkeypatch):
+    from sorter import shell
+
+    f = tmp_path / "док.txt"
+    f.write_text("x")
+    calls = []
+    monkeypatch.setattr(os, "startfile", lambda p: calls.append(p), raising=False)
+    shell.open_file(str(f))
+    assert calls == [os.path.normpath(str(f))]
+
+
+def test_properties_passes_sw_show(tmp_path, monkeypatch):
+    import win32con
+    from win32com.shell import shell as win_shell
+
+    from sorter import shell
+
+    f = tmp_path / "док.txt"
+    f.write_text("x")
+    calls = []
+    monkeypatch.setattr(win_shell, "ShellExecuteEx", lambda **kw: calls.append(kw))
+    shell.properties(str(f))
+    assert calls[0]["nShow"] == win32con.SW_SHOW
+    assert calls[0]["lpVerb"] == "properties"
+    assert calls[0]["lpFile"] == os.path.normpath(str(f))
+
+
+def test_shortcut_unc_target_unchanged(tmp_path):
+    from sorter import shell
+
+    target = r"\\host\share\Папка"
+    lnk = str(tmp_path / "unc.lnk")
+    shell.create_shortcut(lnk, target)
+    assert shell.read_shortcut(lnk) == target
+
+
+class _DummyTk:
+    def withdraw(self):
+        pass
+
+    def attributes(self, *a):
+        pass
+
+    def destroy(self):
+        pass
+
+
+@pytest.fixture
+def fake_tk(monkeypatch):
+    import tkinter
+    from tkinter import filedialog
+
+    monkeypatch.setattr(tkinter, "Tk", _DummyTk)
+    return filedialog
+
+
+def test_pick_folder_backslashes(fake_tk, monkeypatch):
+    from sorter import shell
+
+    monkeypatch.setattr(fake_tk, "askdirectory", lambda **kw: "C:/a/Папка")
+    assert shell.pick_folder("C:/") == r"C:\a\Папка"
+
+
+def test_pick_folder_cancel_returns_none(fake_tk, monkeypatch):
+    from sorter import shell
+
+    monkeypatch.setattr(fake_tk, "askdirectory", lambda **kw: "")
+    assert shell.pick_folder(None) is None
+
+
+def test_pick_folder_error_propagates(fake_tk, monkeypatch):
+    from sorter import shell
+
+    def boom(**kw):
+        raise RuntimeError("dialog failed")
+
+    monkeypatch.setattr(fake_tk, "askdirectory", boom)
+    with pytest.raises(RuntimeError, match="dialog failed"):
+        shell.pick_folder(None)

@@ -25,7 +25,12 @@ def reveal(path: str) -> None:
 
 
 def properties(path: str) -> None:
-    """Открыть стандартное окно «Свойства». Возвращается сразу, не дожидаясь закрытия."""
+    """Открыть стандартное окно «Свойства». Возвращается сразу, не дожидаясь закрытия.
+
+    Окно принадлежит вызывающему процессу: в долгоживущем сервере остаётся открытым,
+    при завершении процесса закрывается.
+    """
+    import win32con
     from win32com.shell import shell as win_shell, shellcon
 
     path = _require_exists(path)
@@ -33,6 +38,7 @@ def properties(path: str) -> None:
         lpVerb="properties",
         fMask=shellcon.SEE_MASK_INVOKEIDLIST,
         lpFile=path,
+        nShow=win32con.SW_SHOW,  # по умолчанию в pywin32 0 = SW_HIDE
     )
 
 
