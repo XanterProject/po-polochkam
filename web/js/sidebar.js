@@ -99,7 +99,9 @@ export function createSidebar({ store, selection, root = document }) {
         inner.appendChild(n);
         rows.set(i, n);
       }
-      if (+n.dataset.id !== f.id) {
+      const key = `${f.id}|${f.name}|${f.rel_path}|${f.ext}`;
+      if (n._key !== key) {
+        n._key = key;
         n.dataset.id = f.id;
         n.title = f.rel_path || f.name;
         n.firstChild.textContent = f.name;
