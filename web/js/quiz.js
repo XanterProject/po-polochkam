@@ -1,0 +1,367 @@
+// Режим опроса: полноэкранный слой, файлы по очереди, тег -> папка. Прогресс не сохраняется.
+import { suggest, resolve, middleEllipsis } from "./quizmatch.js";
+import { buildGroupPaths } from "./modal.js";
+import { showToast } from "./toast.js";
+
+const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function animMs() {
+  const v = getComputedStyle(document.documentElement).getPropertyValue("--t-med").trim();
+  const n = parseFloat(v);
+  if (!Number.isFinite(n)) return 220;
+  return /\ds$/.test(v) && !/ms$/.test(v) ? n * 1000 : n;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function btn(cls, text) {
+  const b = el("button", cls, text);
+  b.type = "button";
+  return b;
+}
+
+// Ждёт, пока условие по store станет истинным (ack приходит раньше patch), но не дольше ms.
+function untilStore(store, cond, ms = 3000) {
+  return new Promise((resolve) => {
+    if (cond()) return resolve(true);
+    let off = null;
+    const done = (v) => {
+      clearTimeout(timer);
+      if (off) off();
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(cond()), ms);
+    off = store.subscribe(() => cond() && done(true));
+  });
+}
+
+// assignFiles — оптимистичный перенос из dnd.js (с откатом и тостом).
+export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = document.getElementById("overlay-root") }) {
+  let session = null;
+
+  function open() {
+    if (session) return;
+    const queue = store.unsorted().slice().sort((a, b) => collator.compare(a.name, b.name)).map((f) => f.id);
+    const N = queue.length;
+    let idx = 0;
+    let busy = false; // идёт tag.create — повторный Enter игнорируется
+    let list = null; // {el, items, cur, tag, created}
+    let sugg = { items: [], cur: -1 };
+    const prevFocus = document.activeElement;
+    const toast = (e) => showToast(e && e.message ? e.message : String(e), overlayRoot);
+
+    // ---------- DOM ----------
+    const root = el("div", "quiz");
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", "Опрос");
+    const panel = el("div", "quiz-panel");
+    const head = el("div", "quiz-head");
+    const counter = el("span", "quiz-counter");
+    const closeBtn = btn("quiz-close", "Закрыть (Esc)");
+    head.append(counter, closeBtn);
+    const body = el("div", "quiz-body");
+    panel.append(head, body);
+    const tip = el("div", "quiz-tip");
+    root.append(panel, tip);
+
+    const nameEl = el("div", "quiz-name");
+    const pathEl = el("div", "quiz-path");
+    const chipsEl = el("div", "quiz-chips");
+    const actions = el("div", "quiz-actions");
+    const openBtn = btn("quiz-open", "Открыть");
+    const propsBtn = btn("quiz-props", "Свойства");
+    const skipBtn = btn("quiz-skip", "Пропустить");
+    actions.append(openBtn, propsBtn, skipBtn);
+    const tagRow = el("div", "quiz-tagrow");
+    const input = el("input", "quiz-input");
+    input.type = "text";
+    input.placeholder = "Тег папки";
+    input.setAttribute("aria-label", "Тег");
+    input.autocomplete = "off";
+    const suggEl = el("div", "quiz-sugg");
+    suggEl.hidden = true;
+    const confirmBtn = btn("quiz-confirm", "Подтвердить (Enter)");
+    tagRow.append(input, suggEl, confirmBtn);
+    const listHost = el("div", "quiz-listhost");
+    const doneEl = el("div", "quiz-done");
+    const doneText = el("div", "quiz-done-text", "Готово — файлы закончились");
+    const doneBtn = btn("quiz-done-close", "Закрыть");
+    doneEl.append(doneText, doneBtn);
+    body.append(nameEl, pathEl, chipsEl, actions, tagRow, listHost, doneEl);
+
+    // ---------- путь с обрезкой середины ----------
+    const measureCtx = document.createElement("canvas").getContext("2d");
+    let fullPath = "";
+    function fitPath() {
+      const cs = getComputedStyle(pathEl);
+      measureCtx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const w = pathEl.clientWidth;
+      pathEl.textContent = w > 0 ? middleEllipsis(fullPath, (s) => measureCtx.measureText(s).width <= w) : fullPath;
+    }
+    pathEl.addEventListener("mouseenter", () => {
+      tip.textContent = fullPath;
+      const r = pathEl.getBoundingClientRect();
+      tip.style.left = r.left + "px";
+      tip.style.top = r.bottom + 4 + "px";
+      tip.style.maxWidth = Math.max(240, window.innerWidth - r.left - 16) + "px";
+      tip.classList.add("show");
+    });
+    pathEl.addEventListener("mouseleave", () => tip.classList.remove("show"));
+    const onResize = () => current() && fitPath();
+    window.addEventListener("resize", onResize);
+
+    // ---------- состояние файла ----------
+    const current = () => (idx < N ? store.file(queue[idx]) : null);
+
+    function renderChips() {
+      const f = current();
+      const tags = f ? store.fileTags(f.id) : [];
+      const sig = tags.map((t) => t.id + ":" + t.name).join("|");
+      if (chipsEl._sig === sig) return;
+      chipsEl._sig = sig;
+      chipsEl.textContent = "";
+      for (const t of tags) chipsEl.appendChild(el("span", "tag tag--chip quiz-chip", t.name));
+    }
+
+    function show() {
+      closeList();
+      tip.classList.remove("show");
+      // файл ушёл/распределён в другом месте — пропускаем молча
+      while (idx < N) {
+        const f = store.file(queue[idx]);
+        if (f && (f.group_id ?? null) === null) break;
+        idx++;
+      }
+      const f = current();
+      body.classList.toggle("is-done", !f);
+      if (!f) {
+        counter.hidden = true;
+        hideSugg();
+        setTimeout(() => doneBtn.focus(), 0);
+        return;
+      }
+      counter.hidden = false;
+      counter.textContent = `${idx + 1} / ${N}`;
+      nameEl.textContent = f.name;
+      fullPath = f.path;
+      fitPath();
+      chipsEl._sig = null;
+      renderChips();
+      input.value = "";
+      hideSugg();
+      input.focus();
+    }
+
+    // ---------- автодополнение ----------
+    function hideSugg() {
+      sugg = { items: [], cur: -1 };
+      suggEl.hidden = true;
+      suggEl.textContent = "";
+    }
+    function renderSugg() {
+      const items = suggest(input.value, store.tags());
+      // единственный подсказанный тег, равный вводу, не показываем
+      const exact = items.length === 1 && items[0].name.toLowerCase() === input.value.trim().toLowerCase();
+      sugg = { items: exact ? [] : items, cur: -1 };
+      suggEl.textContent = "";
+      suggEl.hidden = !sugg.items.length;
+      for (const t of sugg.items) {
+        const b = btn("quiz-sugg-item", t.name);
+        b.dataset.tag = t.id;
+        b.tabIndex = -1;
+        b.addEventListener("mousedown", (e) => e.preventDefault()); // не уводить фокус из поля
+        b.addEventListener("click", () => {
+          input.value = t.name;
+          hideSugg();
+          input.focus();
+        });
+        suggEl.appendChild(b);
+      }
+    }
+    function markSugg() {
+      [...suggEl.children].forEach((n, i) => n.classList.toggle("focus", i === sugg.cur));
+    }
+    input.addEventListener("input", renderSugg);
+
+    // ---------- список папок ----------
+    function closeList() {
+      if (!list) return false;
+      list.el.remove();
+      list = null;
+      return true;
+    }
+    function markList() {
+      [...list.el.children].forEach((n, i) => n.classList.toggle("focus", i === list.cur));
+      const n = list.el.children[list.cur];
+      if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest" });
+    }
+    function openList(groups, tag, created) {
+      closeList();
+      const paths = new Map(buildGroupPaths(store.groups()).map((p) => [p.id, p.path]));
+      const box = el("div", "quiz-list");
+      box.setAttribute("role", "listbox");
+      box.tabIndex = 0;
+      list = { el: box, items: groups.map((g) => g.id), cur: 0, tag, created };
+      for (const g of groups) {
+        const b = btn("group-item quiz-group", paths.get(g.id) || g.name);
+        b.dataset.id = g.id;
+        b.tabIndex = -1;
+        b.setAttribute("role", "option");
+        b.addEventListener("click", () => pickGroup(g.id));
+        box.appendChild(b);
+      }
+      listHost.appendChild(box);
+      hideSugg();
+      markList();
+      box.focus();
+    }
+    function pickGroup(gid) {
+      const f = current();
+      if (!f || !list) return;
+      const { tag, created } = list;
+      assignFiles([f.id], gid);
+      if (created && tag) conn.send("tag.attach", { tag_id: tag.id, target: "group", ids: [gid] }).catch(toast);
+      idx++;
+      show();
+    }
+
+    // ---------- подтверждение ----------
+    async function confirm() {
+      const f = current();
+      const text = input.value.trim();
+      if (!f || !text || busy || list) return;
+      let r = resolve(text, store);
+      let created = false;
+      if (!r.tag) {
+        busy = true;
+        try {
+          await conn.send("tag.create", { name: text });
+        } catch (e) {
+          busy = false;
+          toast(e);
+          return;
+        }
+        await untilStore(store, () => resolve(text, store).tag !== null);
+        busy = false;
+        if (!session || current() !== f) return;
+        r = resolve(text, store);
+        if (!r.tag) return toast(new Error("Тег не создан"));
+        created = true;
+      }
+      if (r.mode === "single") {
+        assignFiles([f.id], r.groups[0].id);
+        idx++;
+        show();
+      } else {
+        openList(r.groups, r.tag, created);
+      }
+    }
+
+    // ---------- клавиши ----------
+    const isBtn = (t) => t && t.tagName === "BUTTON" && root.contains(t);
+    function onKey(e) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (closeList()) input.focus();
+        else close();
+        return;
+      }
+      if (list && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        e.stopPropagation();
+        list.cur = (list.cur + (e.key === "ArrowDown" ? 1 : -1) + list.items.length) % list.items.length;
+        markList();
+        return;
+      }
+      if (list && e.key === "Enter") {
+        if (isBtn(e.target) && !e.target.classList.contains("quiz-group")) return; // кнопка — как обычно
+        e.preventDefault();
+        e.stopPropagation();
+        pickGroup(list.items[list.cur]);
+        return;
+      }
+      if (!list && e.target === input && sugg.items.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        e.stopPropagation();
+        const n = sugg.items.length;
+        sugg.cur = sugg.cur < 0 ? (e.key === "ArrowDown" ? 0 : n - 1) : (sugg.cur + (e.key === "ArrowDown" ? 1 : -1) + n) % n;
+        markSugg();
+        return;
+      }
+      if (!list && e.key === "Enter") {
+        if (isBtn(e.target)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (sugg.cur >= 0 && sugg.items[sugg.cur]) input.value = sugg.items[sugg.cur].name;
+        hideSugg();
+        confirm();
+        return;
+      }
+      if (e.key === "Tab") {
+        const items = [...root.querySelectorAll(FOCUSABLE)].filter((n) => n.offsetParent !== null);
+        if (!items.length) return;
+        const first = items[0];
+        const last = items[items.length - 1];
+        const inside = root.contains(document.activeElement);
+        if (e.shiftKey && (!inside || document.activeElement === first)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    }
+
+    // ---------- кнопки ----------
+    const shell = (type) => () => {
+      const f = current();
+      if (f) conn.send(type, { file_id: f.id }).catch(toast);
+    };
+    openBtn.addEventListener("click", shell("shell.open"));
+    propsBtn.addEventListener("click", shell("shell.properties"));
+    skipBtn.addEventListener("click", () => {
+      if (!current()) return;
+      idx++;
+      show();
+    });
+    confirmBtn.addEventListener("click", confirm);
+    closeBtn.addEventListener("click", () => close());
+    doneBtn.addEventListener("click", () => close());
+
+    const unsub = store.subscribe(() => {
+      if (current()) renderChips();
+    });
+
+    function close() {
+      if (!session) return;
+      session = null;
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onResize);
+      unsub();
+      canvas.resume();
+      root.classList.remove("open");
+      setTimeout(() => root.remove(), animMs());
+      if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+    }
+
+    session = { close };
+    document.addEventListener("keydown", onKey, true);
+    canvas.pause();
+    overlayRoot.appendChild(root);
+    show();
+    requestAnimationFrame(() => {
+      root.classList.add("open");
+      if (current()) fitPath(); // ширина известна только после вставки
+    });
+  }
+
+  return { open, close: () => session && session.close(), isOpen: () => !!session };
+}

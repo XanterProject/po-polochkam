@@ -7,6 +7,7 @@ import { createSidebar } from "./sidebar.js";
 import { createDnd } from "./dnd.js";
 import { attachContextMenus } from "./menu.js";
 import { createTagsBar, attachChipDetach } from "./tagsbar.js";
+import { createQuiz } from "./quiz.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -66,7 +67,9 @@ attachContextMenus({
 });
 createTagsBar({ el: document.getElementById("tagsbar"), store, conn, overlayRoot: document.getElementById("overlay-root") });
 attachChipDetach({ canvasEl: document.getElementById("canvas"), conn, overlayRoot: document.getElementById("overlay-root") });
-window.__app = { store, conn, camera, canvas, selection, sidebar, dnd };
+const quiz = createQuiz({ store, conn, canvas, assignFiles: dnd.assignFiles });
+document.getElementById("quiz-btn").addEventListener("click", () => quiz.open());
+window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {

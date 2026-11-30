@@ -1,0 +1,200 @@
+"""Режим опроса: сквозная проверка в headless Edge на маленькой своей БД (5 нераспределённых файлов, FakeShell)."""
+import json
+import os
+
+import pytest
+
+from sorter import db
+from sorter.state import State
+from test_web import EDGE, _click, _mouse, _serve, _wait, cdp_page  # noqa: F401
+from test_web_menus import FakeShell, _key, _type, _w
+
+pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не найден")
+
+SOURCE = r"\\demo-server\share\Входящие"
+LONG_DIR = "\\".join(["Очень длинная вложенная папка номер %d" % i for i in range(1, 8)])
+NAMES = ["A1 Длинный путь.pdf", "A2 Счёт.pdf", "A3 Дубль.pdf", "A4 Новый тег.pdf", "A5 Последний.pdf"]
+
+
+def _seed(path):
+    conn = db.connect(path)
+    st = State(conn)
+    buh = st.create_group("Бухгалтерия", None, 0, 0)["id"]
+    d1 = st.create_group("Дубль-1", None, 800, 0)["id"]
+    d2 = st.create_group("Дубль-2", None, 1600, 0)["id"]
+    t_sch = st.create_tag("Счета")["id"]
+    t_dbl = st.create_tag("Дубль")["id"]
+    st.attach_tag(t_sch, "group", [buh])
+    st.attach_tag(t_dbl, "group", [d1, d2])
+    rows = []
+    for i, name in enumerate(NAMES):
+        rel = (LONG_DIR + "\\" + name) if i == 0 else ("Папка\\" + name)
+        rows.append((SOURCE + "\\" + rel, SOURCE, rel, name, "pdf", 100 + i, 1_700_000_000_000_000_000 + i, None))
+    with conn:
+        conn.executemany(
+            "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows)
+    conn.close()
+    return {"buh": buh, "d1": d1, "d2": d2, "t_sch": t_sch, "t_dbl": t_dbl}
+
+
+@pytest.fixture(scope="module")
+def env(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("quizdb")
+    ids = _seed(str(tmp / "state.db"))
+    shell = FakeShell()
+    gen = _serve(str(tmp / "state.db"), shell=shell)
+    yield next(gen), shell, ids
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+
+def _arrow(cdp, k):
+    vk = {"ArrowDown": 40, "ArrowUp": 38}[k]
+    cdp.call("Input.dispatchKeyEvent", type="rawKeyDown", key=k, code=k, windowsVirtualKeyCode=vk)
+    cdp.call("Input.dispatchKeyEvent", type="keyUp", key=k, code=k, windowsVirtualKeyCode=vk)
+
+
+def _q(cdp, js):
+    return cdp.eval(f"(() => {{ const q = document.querySelector('.quiz'); return {js}; }})()")
+
+
+def _rects(cdp):
+    return cdp.eval("""(() => {
+      const r = (s) => { const b = document.querySelector(s).getBoundingClientRect(); return [b.left, b.top, b.width, b.height]; };
+      return { panel: r('.quiz-panel'), body: r('.quiz-body'), path: r('.quiz-path'), name: r('.quiz-name'), input: r('.quiz-input') };
+    })()""")
+
+
+def _name(cdp):
+    return _q(cdp, "q && q.querySelector('.quiz-name').textContent")
+
+
+def _counter(cdp):
+    return _q(cdp, "q && q.querySelector('.quiz-counter').textContent")
+
+
+def _center(cdp, selector):
+    return cdp.eval(f"""(() => {{
+      const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    }})()""")
+
+
+def _open(cdp):
+    _click(cdp, *_center(cdp, "#quiz-btn"))
+    _w(cdp, "!!document.querySelector('.quiz.open')", "опрос открыт")
+
+
+def _group_of(cdp, name):
+    return cdp.eval(f"window.__app.store.files().find((f) => f.name === {json.dumps(name, ensure_ascii=False)}).group_id")
+
+
+def test_quiz_flow(env, cdp_page):
+    cdp = cdp_page
+    url, shell, ids = env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.unsorted().length === 5 && !!document.querySelector('.world')", 150)
+    world_hidden = "document.querySelector('.world').style.display === 'none'"
+
+    # ---- открытие: полотно на паузе, 1 / 5, первый файл по алфавиту ----
+    assert cdp.eval(world_hidden) is False
+    _open(cdp)
+    assert cdp.eval(world_hidden) is True
+    assert _counter(cdp) == "1 / 5"
+    assert _name(cdp) == NAMES[0]
+    assert cdp.eval("document.activeElement.className") == "quiz-input"
+    assert cdp.eval("document.getElementById('quiz-btn').closest('#sidebar') !== null")
+
+    # ---- длинный путь: обрезка середины, подсказка без сдвига вёрстки ----
+    full = SOURCE + "\\" + LONG_DIR + "\\" + NAMES[0]
+    shown = _q(cdp, "q.querySelector('.quiz-path').textContent")
+    assert "…" in shown and shown != full and shown.startswith(SOURCE[:10]) and shown.endswith(".pdf"), shown
+    before = _rects(cdp)
+    assert _q(cdp, "getComputedStyle(q.querySelector('.quiz-path')).whiteSpace") == "nowrap"
+    _mouse(cdp, "mouseMoved", *_center(cdp, ".quiz-path"))
+    _w(cdp, "document.querySelector('.quiz-tip.show') !== null", "подсказка показана")
+    assert cdp.eval("document.querySelector('.quiz-tip').textContent") == full
+    assert cdp.eval("getComputedStyle(document.querySelector('.quiz-tip')).position") == "fixed"
+    assert _rects(cdp) == before  # вёрстка не сдвинулась
+    _mouse(cdp, "mouseMoved", 5, 5)
+    _w(cdp, "document.querySelector('.quiz-tip.show') === null", "подсказка скрыта")
+    assert _rects(cdp) == before
+
+    # ---- «Открыть» / «Свойства» ----
+    _click(cdp, *_center(cdp, ".quiz-open"))
+    _click(cdp, *_center(cdp, ".quiz-props"))
+    _w(cdp, "true")
+    for _ in range(100):
+        if len(shell.calls) >= 2:
+            break
+        cdp.eval("new Promise((r) => setTimeout(r, 50))")
+    assert shell.calls == [("open", full), ("properties", full)], shell.calls
+
+    # ---- «Пропустить» ----
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[1], ensure_ascii=False)}", "второй файл")
+    assert _counter(cdp) == "2 / 5"
+    assert _group_of(cdp, NAMES[0]) is None  # пропущенный остался нераспределённым
+
+    # ---- single: тег с одной папкой — файл уходит сразу, следующий показан ----
+    _type(cdp, "сч")
+    _w(cdp, "document.querySelectorAll('.quiz-sugg-item').length === 1", "автодополнение")
+    assert cdp.eval("document.querySelector('.quiz-sugg-item').textContent") == "Счета"
+    _arrow(cdp, "ArrowDown")
+    _key(cdp, "Enter")  # подсказка подставляется и подтверждается
+    _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[2], ensure_ascii=False)}", "третий файл")
+    assert _counter(cdp) == "3 / 5"
+    assert cdp.eval("document.querySelectorAll('.quiz-list').length") == 0  # список не показывался
+    _w(cdp, f"window.__app.store.file({cdp.eval('window.__app.store.files().find((f) => f.name === ' + json.dumps(NAMES[1], ensure_ascii=False) + ').id')}).group_id === {ids['buh']}", "A2 в Бухгалтерии")
+    assert cdp.eval("document.querySelector('.quiz-input').value") == ""
+
+    # ---- choose: два варианта; Esc сначала закрывает список ----
+    _type(cdp, "дубль")  # точное совпадение (без регистра) — подсказка не нужна
+    _key(cdp, "Enter")
+    _w(cdp, "document.querySelectorAll('.quiz-group').length === 2", "список из двух папок")
+    assert cdp.eval("[...document.querySelectorAll('.quiz-group')].map((b) => b.textContent)") == ["Дубль-1", "Дубль-2"]
+    _key(cdp, "Escape")
+    _w(cdp, "document.querySelectorAll('.quiz-list').length === 0", "список закрыт")
+    assert cdp.eval("!!document.querySelector('.quiz.open')")  # опрос остался открыт
+    assert _name(cdp) == NAMES[2]
+    _key(cdp, "Enter")  # поле ещё содержит «Дубль»
+    _w(cdp, "document.querySelectorAll('.quiz-group').length === 2")
+    _arrow(cdp, "ArrowDown")
+    _key(cdp, "Enter")
+    _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[3], ensure_ascii=False)}", "четвёртый файл")
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === {json.dumps(NAMES[2], ensure_ascii=False)}).group_id === {ids['d2']}", "A3 во второй папке")
+
+    # ---- новый тег: tag.create, список всех папок, tag.attach к выбранной ----
+    ntags = cdp.eval("window.__app.store.tags().length")
+    _type(cdp, "Новый-тег")
+    _click(cdp, *_center(cdp, ".quiz-confirm"))
+    _w(cdp, "document.querySelectorAll('.quiz-group').length === 3", "все три папки")
+    assert cdp.eval("window.__app.store.tags().length") == ntags + 1
+    _click(cdp, *_center(cdp, f'.quiz-group[data-id="{ids["d1"]}"]'))
+    _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[4], ensure_ascii=False)}", "пятый файл")
+    tid = cdp.eval("window.__app.store.tags().find((t) => t.name === 'Новый-тег').id")
+    _w(cdp, f"window.__app.store.group({ids['d1']}).tags.includes({tid})", "тег назначен выбранной группе")
+    assert cdp.eval(f"window.__app.store.group({ids['d2']}).tags.includes({tid})") is False
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === {json.dumps(NAMES[3], ensure_ascii=False)}).group_id === {ids['d1']}")
+    assert _counter(cdp) == "5 / 5"
+
+    # ---- последний: пропуск -> «Готово» -> закрыть ----
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _w(cdp, "document.querySelector('.quiz-done-text') && getComputedStyle(document.querySelector('.quiz-done')).display !== 'none'", "экран «Готово»")
+    assert cdp.eval("document.querySelector('.quiz-done-text').textContent") == "Готово — файлы закончились"
+    _click(cdp, *_center(cdp, ".quiz-done-close"))
+    _w(cdp, "document.querySelectorAll('.quiz').length === 0", "слой убран")
+    assert cdp.eval(world_hidden) is False  # полотно возобновлено
+
+    # ---- повторное открытие: сначала, только нераспределённые (A1, A5) ----
+    _open(cdp)
+    assert _counter(cdp) == "1 / 2"
+    assert _name(cdp) == NAMES[0]
+    # Esc закрывает опрос
+    _key(cdp, "Escape")
+    _w(cdp, "document.querySelectorAll('.quiz').length === 0", "закрыт по Esc")
+    assert cdp.eval(world_hidden) is False
+    assert not cdp.errors, cdp.errors

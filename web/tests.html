@@ -8,7 +8,7 @@
 <pre id="results">running…</pre>
 <script type="module">
   import { runAll } from "./js/tests/harness.js";
-  const files = ["store.test.js", "ws.test.js", "layout.test.js", "camera.test.js", "canvas.test.js", "selection.test.js", "sidebar.test.js", "dnd.test.js", "menu.test.js", "tagsbar.test.js"];
+  const files = ["store.test.js", "ws.test.js", "layout.test.js", "camera.test.js", "canvas.test.js", "selection.test.js", "sidebar.test.js", "dnd.test.js", "menu.test.js", "tagsbar.test.js", "quizmatch.test.js"];
   try {
     for (const f of files) await import("./js/tests/" + f);
     await runAll();
