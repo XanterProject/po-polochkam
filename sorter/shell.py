@@ -1,0 +1,89 @@
+"""Действия Windows: открыть файл, показать в Проводнике, свойства, ярлыки, выбор папки.
+
+Все функции бросают исключение при ошибке; молча ничего не глотается.
+"""
+import os
+import subprocess
+import threading
+
+
+def _require_exists(path: str) -> str:
+    path = os.path.normpath(path)
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    return path
+
+
+def open_file(path: str) -> None:
+    os.startfile(_require_exists(path))
+
+
+def reveal(path: str) -> None:
+    path = _require_exists(path)
+    # Проводник капризен: ключ и путь в кавычках — одной строкой команды.
+    subprocess.Popen(f'explorer /select,"{path}"')
+
+
+def properties(path: str) -> None:
+    """Открыть стандартное окно «Свойства». Возвращается сразу, не дожидаясь закрытия."""
+    from win32com.shell import shell as win_shell, shellcon
+
+    path = _require_exists(path)
+    win_shell.ShellExecuteEx(
+        lpVerb="properties",
+        fMask=shellcon.SEE_MASK_INVOKEIDLIST,
+        lpFile=path,
+    )
+
+
+def create_shortcut(lnk: str, target: str) -> None:
+    import win32com.client
+
+    lnk = os.path.abspath(lnk)
+    if os.path.exists(lnk):
+        raise FileExistsError(lnk)
+    os.makedirs(os.path.dirname(lnk), exist_ok=True)
+    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+    sc.TargetPath = target
+    sc.WorkingDirectory = target
+    sc.Save()
+    if not os.path.exists(lnk):
+        raise OSError(f"ярлык не создан: {lnk}")
+
+
+def read_shortcut(lnk: str) -> str:
+    import win32com.client
+
+    lnk = _require_exists(lnk)
+    return win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk).TargetPath
+
+
+def pick_folder(initial: str | None = None) -> str | None:
+    """Диалог выбора папки в отдельном потоке со своим Tk. None, если отмена."""
+    result: dict = {}
+
+    def run():
+        try:
+            import tkinter
+            from tkinter import filedialog
+
+            root = tkinter.Tk()
+            try:
+                root.withdraw()
+                root.attributes("-topmost", True)
+                kwargs = {"parent": root, "mustexist": True}
+                if initial:
+                    kwargs["initialdir"] = initial
+                chosen = filedialog.askdirectory(**kwargs)
+            finally:
+                root.destroy()
+            result["path"] = os.path.normpath(chosen) if chosen else None
+        except BaseException as e:  # передать в вызывающий поток
+            result["error"] = e
+
+    t = threading.Thread(target=run, name="pick_folder", daemon=True)
+    t.start()
+    t.join()
+    if "error" in result:
+        raise result["error"]
+    return result.get("path")
