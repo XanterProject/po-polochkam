@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+import time
 import urllib.request
 import webbrowser
 
@@ -34,12 +35,20 @@ def running_instance() -> bool:
         return False
 
 
+def _open_when_ready() -> None:
+    for _ in range(100):
+        if running_instance():
+            webbrowser.open(URL)
+            return
+        time.sleep(0.2)
+
+
 def main() -> int:
     if running_instance():
         webbrowser.open(URL)
         return 0
     app = create_app(db_path(), web_dir())
-    threading.Timer(1.0, webbrowser.open, args=(URL,)).start()
+    threading.Thread(target=_open_when_ready, daemon=True).start()
     try:
         uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
     except SystemExit:

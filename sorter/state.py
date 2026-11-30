@@ -43,7 +43,7 @@ class State:
 
     # ---------- чтение ----------
 
-    def _group_dicts(self, where: str = "", params: tuple = ()) -> list:
+    def group_dicts(self, where: str = "", params: tuple = ()) -> list:
         rows = self.conn.execute(f"SELECT {_GROUP_COLS} FROM groups {where} ORDER BY id", params).fetchall()
         tags: dict = {}
         for r in self.conn.execute("SELECT group_id, tag_id FROM group_tags ORDER BY tag_id"):
@@ -58,7 +58,7 @@ class State:
             for r in rows
         ]
 
-    def _file_dicts(self, ids: list | None = None) -> list:
+    def file_dicts(self, ids: list | None = None) -> list:
         if ids is None:
             rows = self.conn.execute(f"SELECT {_FILE_COLS} FROM files ORDER BY id").fetchall()
         else:
@@ -74,7 +74,7 @@ class State:
         return [{**{k: r[k] for k in r.keys()}, "tags": tags.get(r["id"], [])} for r in rows]
 
     def _group(self, gid: int) -> dict:
-        found = self._group_dicts("WHERE id=?", (gid,))
+        found = self.group_dicts("WHERE id=?", (gid,))
         if not found:
             raise ValidationError("Группа не найдена")
         return found[0]
@@ -83,8 +83,8 @@ class State:
         """Без ключа `scan` — его добавляет сервер."""
         return {
             "settings": self.get_settings(),
-            "groups": self._group_dicts(),
-            "files": self._file_dicts(),
+            "groups": self.group_dicts(),
+            "files": self.file_dicts(),
             "tags": [dict(r) for r in self.conn.execute("SELECT id, name FROM tags ORDER BY id")],
             "links": [
                 dict(r)
@@ -219,7 +219,7 @@ class State:
             self.conn.execute("DELETE FROM groups WHERE id=?", (id,))
         children = [self._group(c) for c in child_ids]
         return {
-            "upsert": {"groups": children, "files": self._file_dicts(file_ids)},
+            "upsert": {"groups": children, "files": self.file_dicts(file_ids)},
             "remove": {"groups": [id], "links": link_ids},
         }
 
@@ -242,7 +242,7 @@ class State:
             self._group(group_id)
         with self.conn:
             self.conn.executemany("UPDATE files SET group_id=? WHERE id=?", [(group_id, f) for f in file_ids])
-        return self._file_dicts(file_ids)
+        return self.file_dicts(file_ids)
 
     # ---------- теги ----------
 

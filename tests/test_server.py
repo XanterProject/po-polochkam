@@ -216,3 +216,153 @@ def test_scan_apply_and_shell(make_client, shell, tmp_path):
             assert (dest / "Г" / "a.txt").exists() and not (src / "a.txt").exists()
         finally:
             ws.__exit__(None, None, None)
+
+
+# ---------- ревью: доп. сценарии ----------
+
+import threading
+
+from sorter import applier, db, main as main_module, scanner
+from sorter.planner import Op, Plan
+
+
+def test_scan_failure_broadcasts_error(make_client, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("шара недоступна")
+
+    monkeypatch.setattr(scanner, "scan", boom)
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            err = recv_type(ws, "error")
+            assert err["message"] == "Ошибка сканирования: шара недоступна"
+            assert "req" not in err
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_apply_rejected_while_scanning(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(10)
+        return scanner.ScanResult()
+
+    monkeypatch.setattr(scanner, "scan", slow)
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            assert started.wait(10)
+            assert c.app.state.hub.scan_running
+            for t in ("apply.run", "apply.resume"):
+                ws.send_json({"type": t, "req": 3, "run_id": 1})
+                err = recv_type(ws, "error")
+                assert err["message"] == "Идёт сканирование, подождите" and err["req"] == 3
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+
+
+def test_mutation_rejected_during_apply(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    real = applier.execute
+
+    def slow_execute(*a, **k):
+        started.set()
+        release.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(applier, "execute", slow_execute)
+    with make_client() as c:
+        a, _ = connect(c)
+        b, _ = connect(c)
+        try:
+            a.send_json({"type": "settings.set", "destination": str(tmp_path / "dest")})
+            recv_type(a, "patch")
+            a.send_json({"type": "apply.run", "req": 1})
+            assert started.wait(10)
+            b.send_json({"type": "group.create", "req": 2, "parent_id": None, "name": "Х", "x": 0, "y": 0})
+            err = recv_type(b, "error")
+            assert err["message"] == "Идёт применение" and err["req"] == 2
+            release.set()
+            assert recv_type(a, "apply_result")["failed"] == []
+        finally:
+            release.set()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+
+def test_resume_available_and_resume(make_client, tmp_path):
+    conn = db.connect(str(tmp_path / "state.db"))
+    run_id = applier.start_run(conn, Plan(ops=[Op("rmdir", None, str(tmp_path / "nope"))]))
+    conn.close()
+    with make_client() as c:
+        with c.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+            ra = ws.receive_json()
+            assert ra == {"type": "resume_available", "run_id": run_id, "remaining": 1}
+            ws.send_json({"type": "apply.resume", "req": 4, "run_id": run_id})
+            assert recv_type(ws, "ack")["req"] == 4
+            assert recv_type(ws, "apply_result")["failed"] == []
+            recv_type(ws, "snapshot")
+            ws.send_json({"type": "apply.resume", "req": 5, "run_id": run_id})
+            assert "не найдено" in recv_type(ws, "error")["message"]
+        with c.websocket_connect("/ws") as ws2:
+            ws2.receive_json()
+            ws2.send_json({"type": "ping-no-resume"})
+            assert recv_type(ws2, "error")  # resume_available больше не приходит
+            assert applier.pending_run(c.app.state.hub.conn) is None
+
+
+def test_shell_open_and_properties(client, shell, add_file_server):
+    ws, _ = connect(client)
+    try:
+        fid, path = add_file_server
+        # файл добавлен после подключения: сервер читает БД на каждый запрос
+        ws.send_json({"type": "shell.open", "req": 1, "file_id": fid})
+        assert recv_type(ws, "ack")["req"] == 1
+        ws.send_json({"type": "shell.properties", "req": 2, "file_id": fid})
+        assert recv_type(ws, "ack")["req"] == 2
+        assert shell.calls == [("open", path), ("properties", path)]
+        ws.send_json({"type": "shell.open", "req": 3, "file_id": 12345})
+        assert recv_type(ws, "error")["req"] == 3
+    finally:
+        ws.__exit__(None, None, None)
+
+
+@pytest.fixture
+def add_file_server(client):
+    conn = client.app.state.hub.conn
+    cur = conn.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns) VALUES (?,?,?,?,?,?,?)",
+        (r"C:\s\f.txt", r"C:\s", "f.txt", "f.txt", "txt", 1, 1),
+    )
+    conn.commit()
+    return cur.lastrowid, r"C:\s\f.txt"
+
+
+def test_running_instance(monkeypatch):
+    class Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self.body
+
+    monkeypatch.setattr(main_module.urllib.request, "urlopen", lambda *a, **k: Resp(b"sorter"))
+    assert main_module.running_instance() is True
+    monkeypatch.setattr(main_module.urllib.request, "urlopen", lambda *a, **k: Resp(b"other"))
+    assert main_module.running_instance() is False
+
+    def refuse(*a, **k):
+        raise OSError("refused")
+
+    monkeypatch.setattr(main_module.urllib.request, "urlopen", refuse)
+    assert main_module.running_instance() is False

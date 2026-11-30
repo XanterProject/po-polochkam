@@ -20,6 +20,7 @@ from .state import State, ValidationError
 log = logging.getLogger(__name__)
 
 BUSY_APPLY = "Идёт применение"
+BUSY_SCAN = "Идёт сканирование, подождите"
 NOT_FOUND = "Объект не найден"
 SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
 
@@ -114,13 +115,17 @@ class Hub:
                 conn.close()
 
         result = None
+        failure = None
         try:
             result = await asyncio.to_thread(work)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             log.exception("Сканирование не удалось")
+            failure = f"Ошибка сканирования: {e}"
         finally:
             self.scan_running = False
         await self.broadcast({"type": "scan_progress", "running": False, "scanned": self.scanned})
+        if failure:
+            await self.broadcast({"type": "error", "message": failure})
         if result and (result.added or result.removed or result.relinked or result.updated):
             await self.broadcast(self.snapshot_msg())
 
@@ -167,7 +172,7 @@ class Hub:
     def _groups_by_ids(self, ids: list) -> list:
         if not ids:
             return []
-        return self.state._group_dicts(f"WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+        return self.state.group_dicts(f"WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
 
     @staticmethod
     def _patch(upsert=None, remove=None, settings=None) -> dict:
@@ -202,13 +207,13 @@ class Hub:
             gids = [r[0] for r in self.conn.execute("SELECT group_id FROM group_tags WHERE tag_id=?", (tid,))]
             fids = [r[0] for r in self.conn.execute("SELECT file_id FROM file_tags WHERE tag_id=?", (tid,))]
             s.delete_tag(tid)
-            return P({"groups": self._groups_by_ids(gids), "files": s._file_dicts(fids)}, {"tags": [tid]})
+            return P({"groups": self._groups_by_ids(gids), "files": s.file_dicts(fids)}, {"tags": [tid]})
         if t in ("tag.attach", "tag.detach"):
             ids = list(m["ids"])
             (s.attach_tag if t == "tag.attach" else s.detach_tag)(m["tag_id"], m["target"], ids)
             if m["target"] == "group":
                 return P({"groups": self._groups_by_ids(ids)})
-            return P({"files": s._file_dicts(ids)})
+            return P({"files": s.file_dicts(ids)})
         if t == "link.create":
             return P({"links": [s.create_link(m["target_group_id"], m["container_group_id"])]})
         if t == "link.move":
@@ -226,8 +231,8 @@ class Hub:
             ):
                 raise ValidationError(SRC_IN_DEST)
             new = s.set_settings(**fields)
-            if "sources" in fields or "destination" in fields:
-                self.request_scan()
+            if {"sources", "destination", "scan_interval_min"} & set(fields):
+                self.request_scan()  # смена путей — скан; смена интервала — будит цикл
             return P(settings=new)
         raise KeyError(t)
 
@@ -269,6 +274,8 @@ class Hub:
                 plan = await asyncio.to_thread(build_plan, snap, os.path.exists, to_unc)
                 await ack()
                 return await self.send(ws, {"type": "apply_preview", "summary": plan.summary})
+            if t in ("apply.run", "apply.resume") and not self.applying and self.scan_running:
+                return await err(BUSY_SCAN)
             if t == "apply.run":
                 if self.applying:
                     return await err(BUSY_APPLY)
