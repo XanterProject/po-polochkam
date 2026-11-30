@@ -1,0 +1,132 @@
+"""Чистое построение плана применения: без обращений к диску, кроме переданного exists()."""
+from __future__ import annotations
+
+import ntpath
+from dataclasses import dataclass, field
+from typing import Callable, Literal
+
+TRASH_DIR = "!УДАЛЕНИЕ!"
+UNSORTED_DIR = "Не распределённое"
+
+
+@dataclass
+class Op:
+    kind: Literal["move", "shortcut", "rmdir"]
+    src: str | None
+    dst: str
+    file_id: int | None = None
+
+
+@dataclass
+class Plan:
+    ops: list[Op] = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
+
+
+def _norm(p: str) -> str:
+    return ntpath.normcase(ntpath.normpath(p))
+
+
+def unique_path(path: str, taken: Callable[[str], bool]) -> str:
+    """`a.pdf` -> `a (2).pdf`, `a (3).pdf`…; без расширения -> `name (2)`."""
+    if not taken(path):
+        return path
+    base, ext = ntpath.splitext(path)
+    n = 2
+    while True:
+        cand = f"{base} ({n}){ext}"
+        if not taken(cand):
+            return cand
+        n += 1
+
+
+def _is_under(path: str, root: str) -> bool:
+    p, r = _norm(path), _norm(root)
+    return p != r and p.startswith(r.rstrip("\\") + "\\")
+
+
+def build_plan(snap: dict, exists: Callable[[str], bool],
+               to_unc: Callable[[str], str] = lambda p: p) -> Plan:
+    dest = snap["settings"].get("destination")
+    if not dest:
+        raise ValueError("Не выбрана папка назначения")
+
+    groups = {g["id"]: g for g in snap["groups"]}
+
+    def group_parts(gid: int) -> list[str]:
+        parts: list[str] = []
+        seen: set[int] = set()
+        while gid is not None and gid in groups and gid not in seen:
+            seen.add(gid)
+            parts.append(groups[gid]["name"])
+            gid = groups[gid]["parent_id"]
+        return parts[::-1]
+
+    def group_dir(gid: int) -> str:
+        return ntpath.join(dest, *group_parts(gid))
+
+    # (file, desired, kind) — kind: group | trash | unsorted
+    wanted = []
+    for f in sorted(snap["files"], key=lambda x: x["id"]):
+        g = groups.get(f["group_id"]) if f["group_id"] is not None else None
+        if g is None:
+            wanted.append((f, ntpath.join(dest, UNSORTED_DIR, f["rel_path"]), "unsorted"))
+        elif g["kind"] == "trash":
+            wanted.append((f, ntpath.join(dest, TRASH_DIR, f["rel_path"]), "trash"))
+        else:
+            wanted.append((f, ntpath.join(group_dir(g["id"]), f["name"]), "group"))
+
+    reserved: set[str] = set()
+    pending = []
+    for f, desired, kind in wanted:
+        if _norm(f["path"]) == _norm(desired):
+            reserved.add(_norm(desired))
+        else:
+            pending.append((f, desired, kind))
+
+    def taken(p: str) -> bool:
+        return _norm(p) in reserved or exists(p)
+
+    moves: list[Op] = []
+    to_trash = to_unsorted = 0
+    for f, desired, kind in pending:
+        dst = unique_path(desired, taken)
+        reserved.add(_norm(dst))
+        moves.append(Op("move", f["path"], dst, f["id"]))
+        if kind == "trash":
+            to_trash += 1
+        elif kind == "unsorted":
+            to_unsorted += 1
+
+    shortcuts: list[Op] = []
+    for ln in sorted(snap["links"], key=lambda x: x["id"]):
+        tgt = groups.get(ln["target_group_id"])
+        cont = groups.get(ln["container_group_id"])
+        if tgt is None or cont is None or tgt["kind"] == "trash" or cont["kind"] == "trash":
+            continue
+        dst = unique_path(ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk"), taken)
+        reserved.add(_norm(dst))
+        shortcuts.append(Op("shortcut", to_unc(group_dir(tgt["id"])), dst))
+
+    # rmdir: исходные папки уходящих файлов и их предки до корня источника (не включая)
+    target_dirs = [_norm(ntpath.dirname(m.dst)) for m in moves]
+    by_id = {f["id"]: f for f in snap["files"]}
+    cand: dict[str, tuple[str, int]] = {}
+    for m in moves:
+        root = by_id[m.file_id]["source_root"]
+        d = ntpath.dirname(m.src)
+        while _is_under(d, root):
+            cand.setdefault(_norm(d), (d, len(_norm(d).split("\\"))))
+            d = ntpath.dirname(d)
+
+    def blocked(nd: str) -> bool:
+        return any(t == nd or t.startswith(nd + "\\") for t in target_dirs)
+
+    rmdirs = [Op("rmdir", None, d) for nd, (d, _) in
+              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0])) if not blocked(nd)]
+
+    return Plan(
+        ops=moves + shortcuts + rmdirs,
+        summary={"moves": len(moves), "to_trash": to_trash, "to_unsorted": to_unsorted,
+                 "links": len(shortcuts), "rmdirs": len(rmdirs)},
+    )
