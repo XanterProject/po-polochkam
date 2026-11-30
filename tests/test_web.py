@@ -235,3 +235,141 @@ def test_dblclick_new_group_only_on_empty_space(demo_url, cdp_page):
     _real_dblclick(cdp_page, *pts["empty"])
     assert cdp_page.eval("window.__prompts") == 1
     assert not cdp_page.errors
+
+
+@pytest.fixture
+def dnd_url(tmp_path_factory):
+    """Своя демо-БД на тест: перетаскивание меняет данные."""
+    tmp = tmp_path_factory.mktemp("dnddb")
+    seed_demo.seed(str(tmp / "state.db"), n_files=8000)
+    yield from _serve(str(tmp / "state.db"))
+
+
+DND_READY_JS = """(async () => {
+  const app = window.__app;
+  if (!app || !app.store.unsorted().length || !document.querySelector('.world .group')) return null;
+  const q = document.querySelector('.unsorted-search');
+  q.value = '0';
+  q.dispatchEvent(new Event('input'));
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  return { filtered: app.sidebar.ids().length, unsorted: app.store.unsorted().length };
+})()"""
+
+ROW_POS_JS = """(async (idx) => {
+  const list = document.getElementById('unsorted-list');
+  list.scrollTop = Math.max(0, idx * 28 - 56);
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  const row = document.querySelector('.vl-row[data-index="' + idx + '"]');
+  const b = row.getBoundingClientRect();
+  return [b.left + 40, b.top + b.height / 2];
+})"""
+
+TARGET_POS_JS = """(async () => {
+  const app = window.__app;
+  const g = app.store.childGroups(null).find((x) => x.collapsed === false && app.store.groupFiles(x.id).length < 50);
+  const b = app.canvas.boxOf(g.id);
+  app.camera.set({ x: b.x - 100, y: b.y - 100, zoom: 1 });
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  const r = document.getElementById('canvas').getBoundingClientRect();
+  const s = app.camera.worldToScreen({ x: b.x + 50, y: b.y + 50 });
+  return { gid: g.id, before: app.store.groupFiles(g.id).length, pt: [r.left + s.x, r.top + s.y] };
+})()"""
+
+
+def _mouse(cdp, type_, x, y, mods=0, **kw):
+    cdp.call("Input.dispatchMouseEvent", type=type_, x=x, y=y, modifiers=mods, **kw)
+
+
+def _click(cdp, x, y, mods=0):
+    _mouse(cdp, "mouseMoved", x, y, mods)
+    _mouse(cdp, "mousePressed", x, y, mods, button="left", clickCount=1, buttons=1)
+    _mouse(cdp, "mouseReleased", x, y, mods, button="left", clickCount=1)
+
+
+def _drag(cdp, a, b, mods=0):
+    _mouse(cdp, "mouseMoved", *a, mods)
+    _mouse(cdp, "mousePressed", *a, mods, button="left", clickCount=1, buttons=1)
+    for i in range(1, 9):
+        x = a[0] + (b[0] - a[0]) * i / 8
+        y = a[1] + (b[1] - a[1]) * i / 8
+        _mouse(cdp, "mouseMoved", x, y, mods, buttons=1)
+    _mouse(cdp, "mouseReleased", *b, mods, button="left", clickCount=1)
+
+
+def _wait(cdp, expr, tries=50):
+    for _ in range(tries):
+        v = cdp.eval(expr)
+        if v:
+            return v
+        time.sleep(0.1)
+    return v
+
+
+def test_select_500_drag_to_group_and_back(dnd_url, cdp_page):
+    """Поиск + Shift-диапазон = 500 файлов; перетаскивание в группу и обратно на панель (реальные события мыши)."""
+    cdp_page.call("Page.navigate", url=dnd_url + "/")
+    info = _wait(cdp_page, DND_READY_JS, 150)
+    assert info and info["filtered"] > 600, info
+    total = info["unsorted"]
+    first = cdp_page.eval(f"({ROW_POS_JS})(0)")
+    _click(cdp_page, *first)
+    assert cdp_page.eval("window.__app.selection.size()") == 1
+    last = cdp_page.eval(f"({ROW_POS_JS})(499)")
+    _click(cdp_page, *last, mods=8)  # Shift
+    assert cdp_page.eval("window.__app.selection.size()") == 500
+    assert cdp_page.eval("document.querySelectorAll('.vl-row').length") < 60  # виртуальный список
+    tgt = cdp_page.eval(TARGET_POS_JS)
+    last = cdp_page.eval(f"({ROW_POS_JS})(499)")
+    _drag(cdp_page, last, tgt["pt"])
+    moved = _wait(cdp_page, f"window.__app.store.unsorted().length === {total - 500}")
+    assert moved, "файлы не ушли из нераспределённых"
+    gid = tgt["gid"]
+    after = _wait(cdp_page, f"window.__app.store.groupFiles({gid}).length === {tgt['before'] + 500}")
+    assert after
+    names = cdp_page.eval(f"window.__app.store.groupFiles({gid}).map((f) => f.name)")
+    assert len(names) == tgt["before"] + 500
+    # сервер подтвердил: после эха файлы по-прежнему в группе, счётчик в шапке обновился
+    time.sleep(1)
+    assert cdp_page.eval(f"window.__app.store.groupFiles({gid}).length") == tgt["before"] + 500
+    assert str(tgt["before"] + 500) == cdp_page.eval(
+        f"document.querySelector('.group[data-id=\"{gid}\"] > .group-header .group-count').textContent")
+    assert f"{total - 500} файлов" in cdp_page.eval("document.querySelector('.unsorted-counter').textContent")
+    # обратно: тянем выделенную карточку с полотна на панель
+    pos = _wait(cdp_page, """(() => {
+      const s = window.__app.selection;
+      const c = [...document.querySelectorAll('.card-file.selected')][0];
+      if (!c) return null;
+      const r = c.getBoundingClientRect();
+      return [r.left + 20, r.top + r.height / 2];
+    })()""")
+    assert pos, "выделенных карточек на полотне нет"
+    side = cdp_page.eval("(() => { const r = document.getElementById('sidebar').getBoundingClientRect(); return [r.left + 100, r.top + 300]; })()")
+    _drag(cdp_page, pos, side)
+    assert _wait(cdp_page, f"window.__app.store.unsorted().length === {total}"), "файлы не вернулись на панель"
+    assert cdp_page.eval(f"window.__app.store.groupFiles({gid}).length") == tgt["before"]
+    # Esc снимает выделение
+    cdp_page.call("Input.dispatchKeyEvent", type="keyDown", key="Escape", windowsVirtualKeyCode=27)
+    cdp_page.call("Input.dispatchKeyEvent", type="keyUp", key="Escape", windowsVirtualKeyCode=27)
+    assert cdp_page.eval("window.__app.selection.size()") == 0
+    assert not cdp_page.errors, cdp_page.errors
+
+
+def test_rubber_band_selects_visible_cards(dnd_url, cdp_page):
+    cdp_page.call("Page.navigate", url=dnd_url + "/")
+    assert _wait(cdp_page, DND_READY_JS, 150)
+    tgt = cdp_page.eval(TARGET_POS_JS)
+    x, y = tgt["pt"]
+    _drag(cdp_page, (x - 90, y - 20), (x + 150, y + 150), mods=8)  # старт на пустом месте левее группы
+    n = cdp_page.eval("window.__app.selection.size()")
+    assert n > 0
+    assert cdp_page.eval("document.querySelectorAll('.card-file.selected').length") == n
+    assert cdp_page.eval("document.querySelectorAll('.rubber-band').length") == 0
+    # обычное перетаскивание по пустому месту по-прежнему двигает камеру, а не выделяет
+    cdp_page.eval("window.__app.selection.clear()")
+    cam = cdp_page.eval("window.__app.camera.get().x")
+    r = cdp_page.eval("(() => { const b = document.getElementById('canvas').getBoundingClientRect(); return [b.left, b.top]; })()")
+    _drag(cdp_page, (r[0] + 15, r[1] + 15), (r[0] + 95, r[1] + 15))
+    assert cdp_page.eval("window.__app.camera.get().x") != cam
+    assert cdp_page.eval("window.__app.selection.size()") == 0
+    assert not cdp_page.errors, cdp_page.errors

@@ -2,6 +2,9 @@ import { connect } from "./ws.js";
 import { createStore } from "./store.js";
 import { createCamera } from "./camera.js";
 import { createCanvas } from "./canvas.js";
+import { createSelection, attachRubberBand, bindEscape } from "./selection.js";
+import { createSidebar } from "./sidebar.js";
+import { createDnd } from "./dnd.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -38,7 +41,21 @@ const store = createStore();
 const conn = connect();
 const camera = createCamera({ x: 0, y: 0, zoom: 1 });
 const canvas = createCanvas(document.getElementById("canvas"), store, camera, conn);
-window.__app = { store, conn, camera, canvas };
+const selection = createSelection();
+const sidebar = createSidebar({ store, selection });
+canvas.isSelected = (id) => selection.has(id);
+selection.onChange(() => canvas.render());
+attachRubberBand({ el: document.getElementById("canvas"), canvas, camera, selection });
+bindEscape(selection);
+const dnd = createDnd({
+  store, conn, selection, canvas, camera,
+  canvasEl: document.getElementById("canvas"),
+  listEl: document.getElementById("unsorted-list"),
+  sidebarEl: document.getElementById("sidebar"),
+  overlayRoot: document.getElementById("overlay-root"),
+  listIds: sidebar.ids,
+});
+window.__app = { store, conn, camera, canvas, selection, sidebar, dnd };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {
@@ -59,7 +76,8 @@ conn.on("fatal", (m) => showFatal("Ошибка: " + m.message));
 store.subscribe(() => {
   applyTheme(store.settings().theme);
   renderScan(store.scan());
-  document.getElementById("unsorted-count").textContent = String(store.unsorted().length);
+  // файлы, исчезнувшие из store (скан), снимаются с выделения
+  if (selection.size() && selection.ids().some((id) => !store.file(id))) selection.set(selection.ids().filter((id) => store.file(id)));
 });
 
 document.getElementById("theme-toggle").addEventListener("click", () => {
@@ -70,9 +88,4 @@ document.getElementById("theme-toggle").addEventListener("click", () => {
     console.warn(e.message);
     store.applyPatch({ settings: { theme: prev } });
   });
-});
-const sb = document.getElementById("sidebar");
-document.getElementById("sidebar-toggle").addEventListener("click", () => {
-  const c = sb.classList.toggle("collapsed");
-  document.getElementById("sidebar-toggle").setAttribute("aria-expanded", String(!c));
 });

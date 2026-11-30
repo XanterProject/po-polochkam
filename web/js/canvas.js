@@ -119,6 +119,7 @@ export function createCanvas(el, store, camera, conn) {
   function fillFile(n, b) {
     const f = store.file(b.id);
     if (!f) return;
+    n.classList.toggle("selected", !!(api.isSelected && api.isSelected(f.id)));
     const sig = f.name + "|" + f.ext;
     if (n._sig === sig) return;
     n._sig = sig;
@@ -291,6 +292,8 @@ export function createCanvas(el, store, camera, conn) {
         if (!g) return;
         gesture = { type: "group", id, top: g.parent_id == null, start: pt, origin: { ...originOf(g) }, moved: false };
       } else if (!node || node.classList.contains("group")) {
+        // хук выделения рамкой (Shift+перетаскивание); вернул true — жест его
+        if (e.shiftKey && api.onBackgroundDrag && api.onBackgroundDrag(e, pt)) return;
         gesture = { type: "pan", last: pt };
       } else return; // карточки — задача выделения/перетаскивания
     } else return;
@@ -370,7 +373,9 @@ export function createCanvas(el, store, camera, conn) {
   schedule();
 
   // ---------- API для других задач ----------
-  return {
+  const api = {
+    onBackgroundDrag: null, // (pointerEvent, localPt) => boolean — выделение рамкой
+    isSelected: null, // (fileId) => boolean — подсветка выделенных карточек
     groupAt: (screenPt) => deepestAt(screenPt, "group"),
     fileAt: (screenPt) => (camera.get().zoom < LOD_ZOOM ? null : deepestAt(screenPt, "file")),
     boxOf: (id, kind = "group") => ensureIndex().get(keyOf(kind, id)) || null,
@@ -407,4 +412,5 @@ export function createCanvas(el, store, camera, conn) {
     },
     render: schedule,
   };
+  return api;
 }
