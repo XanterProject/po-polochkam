@@ -49,6 +49,7 @@ export function openMenu(screenPt, items) {
   const menu = document.createElement("div");
   menu.className = "ctx-menu";
   menu.setAttribute("role", "menu");
+  menu.addEventListener("contextmenu", (e) => e.preventDefault());
   const nodes = items.map((it) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -206,8 +207,11 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
       if (c === undefined || c === (g.color ?? null)) return;
       send("group.update", { id: g.id, color: c });
     },
-    makeLink(g) {
-      const container = g.parent_id != null ? g.parent_id : g.id;
+    async makeLink(g) {
+      const items = modal.buildGroupPaths(store.groups(), g.id);
+      if (!items.length) return toast("Нет группы, куда можно положить ярлык");
+      const container = await modal.pickGroup(`Куда положить ярлык „${g.name}“?`, items);
+      if (container === undefined) return;
       const known = new Set(store.links().map((l) => l.id));
       conn.send("link.create", { target_group_id: g.id, container_group_id: container })
         .then(() => revealNewLink(known, g.id, container), fail);

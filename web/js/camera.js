@@ -23,6 +23,7 @@ export function createCamera(init = {}, opts = {}) {
 
   return {
     get: () => ({ ...s }),
+    isAnimating: () => anim !== 0,
     set(n, { keepAnimation = false } = {}) {
       if (!keepAnimation) anim = 0;
       setState({ x: n.x ?? s.x, y: n.y ?? s.y, zoom: n.zoom ?? s.zoom });

@@ -94,6 +94,10 @@ test("modal.confirm resolves true on Enter, false on Esc, text keeps line breaks
   let p = modal.confirm("a\nb", { danger: true });
   assertEq(last(".modal-text").textContent, "a\nb");
   assertEq(last(".modal-ok").classList.contains("danger"), true);
+  assertEq(document.activeElement, last(".modal-cancel")); // опасное: фокус на «Отмена»
+  last(".modal-ok").click();
+  assertEq(await p, true);
+  p = modal.confirm("plain");
   key("Enter");
   assertEq(await p, true);
   p = modal.confirm("x");
@@ -146,4 +150,37 @@ test("modal focus trap wraps Tab", async () => {
   assertEq(document.activeElement, btns[0]);
   key("Escape");
   await p;
+});
+
+const G = (id, name, parent_id = null, kind = "user") => ({ id, name, parent_id, kind });
+const { filterGroupPaths } = modal;
+
+test("buildGroupPaths: full paths, no target, no trash, ru collator", () => {
+  const gs = [G(1, "Документы"), G(2, "Лицензия", 1), G(3, "!УДАЛЕНИЕ!", null, "trash"), G(4, "Архив"), G(5, "Файл 10"), G(6, "Файл 2")];
+  assertEq(modal.buildGroupPaths(gs, 4).map((x) => x.path), ["Документы", "Документы / Лицензия", "Файл 2", "Файл 10"]);
+  assertEq(modal.buildGroupPaths(gs, 4).map((x) => x.id), [1, 2, 6, 5]);
+});
+
+test("filterGroupPaths is case-insensitive substring", () => {
+  const items = modal.buildGroupPaths([G(1, "Документы"), G(2, "Лицензия", 1), G(4, "Архив")]);
+  assertEq(filterGroupPaths(items, " ЛИЦ").map((x) => x.id), [2]);
+  assertEq(filterGroupPaths(items, "").length, 3);
+});
+
+test("modal.pickGroup: filter, Enter picks first, click picks, Esc cancels", async () => {
+  const items = modal.buildGroupPaths([G(1, "Документы"), G(2, "Лицензия", 1), G(4, "Архив")]);
+  let p = modal.pickGroup("Куда?", items);
+  assertEq(lastAll(".group-item").length, 3);
+  const input = last(".modal-input");
+  input.value = "лиц";
+  input.dispatchEvent(new Event("input"));
+  assertEq(lastAll(".group-item").length, 1);
+  key("Enter");
+  assertEq(await p, 2);
+  p = modal.pickGroup("Куда?", items);
+  lastAll(".group-item")[0].click();
+  assertEq(await p, 4); // «Архив» первый по алфавиту
+  p = modal.pickGroup("Куда?", items);
+  key("Escape");
+  assertEq(await p, undefined);
 });

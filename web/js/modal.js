@@ -8,7 +8,8 @@ const rootEl = () => document.getElementById("overlay-root") || document.body;
 function animMs() {
   const v = getComputedStyle(document.documentElement).getPropertyValue("--t-med").trim();
   const n = parseFloat(v);
-  return Number.isFinite(n) ? n : 220;
+  if (!Number.isFinite(n)) return 220;
+  return /\ds$/.test(v) && !/ms$/.test(v) ? n * 1000 : n; // "0.22s" или "220ms"
 }
 
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -116,7 +117,7 @@ export function confirm(text, { danger = false, okLabel = danger ? "Подтве
     textBlock(dialog, text);
     const { ok } = buttons(dialog, finish, { okLabel, cancelLabel, danger, cancelValue: false });
     ok.addEventListener("click", () => finish(true));
-    return { ok: () => finish(true), focus: ok };
+    return { ok: () => finish(true), focus: danger ? dialog.querySelector(".modal-cancel") : ok };
   }, false);
 }
 
@@ -173,5 +174,95 @@ export function pickColor(current = null) {
     row.appendChild(cancel);
     dialog.appendChild(row);
     return { ok: () => finish(current ?? null), focus: firstSel || (current == null ? none : grid.firstChild) };
+  }, undefined);
+}
+
+// ---------- выбор группы ----------
+const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+
+// Чистая: [{id, path:"Родитель / Дочерняя"}] по ru-коллатору; без excludeId и без trash-группы.
+export function buildGroupPaths(groups, excludeId = null) {
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  const pathOf = (g) => {
+    const parts = [];
+    const seen = new Set();
+    for (let c = g; c && !seen.has(c.id); c = byId.get(c.parent_id)) {
+      seen.add(c.id);
+      parts.unshift(c.name);
+    }
+    return parts.join(" / ");
+  };
+  return groups
+    .filter((g) => g.kind !== "trash" && g.id !== excludeId)
+    .map((g) => ({ id: g.id, path: pathOf(g) }))
+    .sort((a, b) => collator.compare(a.path, b.path));
+}
+
+export function filterGroupPaths(items, query) {
+  const q = (query || "").trim().toLowerCase();
+  return q ? items.filter((it) => it.path.toLowerCase().includes(q)) : items;
+}
+
+// items = buildGroupPaths(...) -> Promise<id|undefined> (undefined — отмена)
+export function pickGroup(title, items) {
+  return openModal((dialog, finish) => {
+    textBlock(dialog, title);
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "modal-input";
+    input.placeholder = "Фильтр";
+    input.setAttribute("aria-label", "Фильтр групп");
+    dialog.appendChild(input);
+    const list = document.createElement("div");
+    list.className = "group-list";
+    list.setAttribute("role", "listbox");
+    dialog.appendChild(list);
+    let shown = [];
+    let cur = 0;
+    const mark = () => {
+      [...list.children].forEach((n, i) => n.classList.toggle("focus", i === cur));
+      const n = list.children[cur];
+      if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest" });
+    };
+    const render = () => {
+      shown = filterGroupPaths(items, input.value);
+      cur = 0;
+      list.textContent = "";
+      for (const it of shown) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "group-item";
+        b.setAttribute("role", "option");
+        b.dataset.id = it.id;
+        b.textContent = it.path;
+        b.addEventListener("click", () => finish(it.id));
+        list.appendChild(b);
+      }
+      if (!shown.length) {
+        const e = document.createElement("div");
+        e.className = "group-empty";
+        e.textContent = "Нет подходящих групп";
+        list.appendChild(e);
+      }
+      mark();
+    };
+    input.addEventListener("input", render);
+    input.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      if (shown.length) cur = (cur + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
+      mark();
+    });
+    render();
+    const row = document.createElement("div");
+    row.className = "modal-buttons";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "modal-cancel";
+    cancel.textContent = "Отмена";
+    cancel.addEventListener("click", () => finish(undefined));
+    row.appendChild(cancel);
+    dialog.appendChild(row);
+    return { ok: () => shown.length && finish(shown[cur].id), focus: input };
   }, undefined);
 }
