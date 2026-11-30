@@ -1,5 +1,7 @@
 // Полотно: отрисовка только видимого (пул DOM-узлов), LOD, панорама, зум, группы.
 import { layoutGroup, visibleBoxes } from "./layout.js";
+import * as modal from "./modal.js";
+import { showToast } from "./toast.js";
 
 export const LOD_ZOOM = 0.35;
 const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
@@ -135,12 +137,17 @@ export function createCanvas(el, store, camera, conn) {
     if (!l) return;
     const t = store.group(l.target_group_id);
     const name = t ? t.name : "?";
-    if (n._sig === name) return;
-    n._sig = name;
+    const hl = highlightId === l.id;
+    n.classList.toggle("highlight", hl);
+    const sig = name + "|" + hl;
+    if (n._sig === sig) return;
+    n._sig = sig;
     n.dataset.id = l.id;
     n.title = "Ярлык на группу «" + name + "»";
     n.querySelector(".card-name").textContent = name;
   }
+  let highlightId = null;
+  let highlightTimer = 0;
   let linkMap = null;
   const linkById = (id) => {
     if (!linkMap) linkMap = new Map(store.links().map((l) => [l.id, l]));
@@ -360,14 +367,14 @@ export function createCanvas(el, store, camera, conn) {
     camera.zoomAt(localPt(e), Math.exp(-e.deltaY * unit * 0.0015));
   }, { passive: false });
 
-  el.addEventListener("dblclick", (e) => {
+  el.addEventListener("dblclick", async (e) => {
     // target после setPointerCapture — сам el, поэтому попадание считаем по раскладке
     if (paused || nodeOf(e.target) || deepestAt(localPt(e), "group") !== null) return;
     const p = camera.screenToWorld(localPt(e));
-    const name = window.prompt("Название новой группы:");
-    if (!name || !name.trim()) return;
+    const name = await modal.prompt("Название новой группы:", "");
+    if (name === null || !name.trim()) return;
     conn.send("group.create", { parent_id: null, name: name.trim(), x: p.x, y: p.y })
-      .catch((err) => window.alert(err.message));
+      .catch((err) => showToast(err.message));
   });
 
   schedule();
@@ -398,6 +405,28 @@ export function createCanvas(el, store, camera, conn) {
       const x = b.w * zoom + 2 * M > vw ? b.x - M / zoom : b.x + b.w / 2 - vw / 2 / zoom;
       const y = b.h * zoom + 2 * M > vh ? b.y - M / zoom : b.y + b.h / 2 - vh / 2 / zoom;
       camera.animateTo({ x, y, zoom });
+    },
+    toggleCollapse,
+    // Показывает карточку-ярлык: раскрывает контейнер, подводит камеру, подсвечивает на пару секунд.
+    revealLink(id) {
+      const l = store.links().find((x) => x.id === id);
+      if (!l) return;
+      const cont = store.group(l.container_group_id);
+      if (cont && store.isCollapsed(cont.id)) setCollapsed([cont], false);
+      highlightId = id;
+      clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(() => {
+        highlightId = null;
+        schedule();
+      }, 3000);
+      const b = ensureIndex().get(keyOf("link", id));
+      if (b) {
+        const z = Math.max(camera.get().zoom, 0.6);
+        const vw = el.clientWidth || 1;
+        const vh = el.clientHeight || 1;
+        camera.animateTo({ x: b.x + b.w / 2 - vw / 2 / z, y: b.y + b.h / 2 - vh / 2 / z, zoom: z });
+      }
+      schedule();
     },
     pause() {
       paused = true;

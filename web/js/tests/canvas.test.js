@@ -76,18 +76,16 @@ test("focusGroup aligns a too-tall group by its top-left", () => {
 
 test("dblclick over a group does not prompt; over empty space prompts", () => {
   const t = setup({ groups: [group(1, "G")] });
-  const orig = window.prompt;
-  let prompts = 0;
-  window.prompt = () => (prompts++, null);
+  const prompts = () => document.querySelectorAll(".modal").length;
   try {
     const r = t.el.getBoundingClientRect();
     const fire = (x, y) => t.el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, clientX: r.left + x, clientY: r.top + y }));
     fire(100, HEADER_H + 15); // тело группы; target = el, как при захвате указателя
-    assertEq(prompts, 0);
+    assertEq(prompts(), 0);
     fire(700, 500);
-    assertEq(prompts, 1);
+    assertEq(prompts(), 1);
   } finally {
-    window.prompt = orig;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); // закрыть модалку
     t.done();
   }
 });

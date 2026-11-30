@@ -1,0 +1,267 @@
+// Контекстные меню: openMenu (цифры 1–9, Esc, стрелки), menuFor (чистая), attachContextMenus (обвязка).
+import * as modal from "./modal.js";
+import { showToast } from "./toast.js";
+
+const rootEl = () => document.getElementById("overlay-root") || document.body;
+
+// ---------- чистая часть ----------
+// ctx: {count — размер выделения для файла, act(name, entity) — вызывается действием пункта}
+export function menuFor(kind, entity, store, ctx = {}) {
+  const act = (name) => () => ctx.act && ctx.act(name, entity);
+  const item = (hotkey, label, name, disabled = false) => ({ hotkey, label, id: name, action: act(name), disabled });
+  if (kind === "file") {
+    const multi = (ctx.count || 1) > 1;
+    return [
+      item(1, "Открыть файл", "openFile", multi),
+      item(2, "Открыть путь", "reveal", multi),
+      item(3, "Свойства", "properties", multi),
+      item(4, "Сбросить в нераспределённое", "unassign"),
+      item(5, "Удалить", "trash"),
+      item(6, "Копировать путь", "copyPath"),
+    ];
+  }
+  if (kind === "group") {
+    const locked = entity.kind === "trash";
+    return [
+      item(1, "Новая подгруппа", "newSubgroup", locked),
+      item(2, "Переименовать", "rename", locked),
+      item(3, "Цвет", "color", locked),
+      item(4, "Создать ярлык", "makeLink", locked),
+      item(5, "Расформировать…", "disband", locked),
+      item(6, store.isCollapsed(entity.id) ? "Развернуть" : "Свернуть", "toggleCollapse"),
+    ];
+  }
+  if (kind === "link") {
+    return [item(1, "Перейти к оригиналу", "gotoTarget"), item(2, "Удалить ярлык", "deleteLink")];
+  }
+  return [];
+}
+
+// ---------- само меню ----------
+let current = null;
+
+export function closeMenu() {
+  if (current) current.close();
+}
+
+export function openMenu(screenPt, items) {
+  closeMenu();
+  const menu = document.createElement("div");
+  menu.className = "ctx-menu";
+  menu.setAttribute("role", "menu");
+  const nodes = items.map((it) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ctx-item" + (it.disabled ? " disabled" : "");
+    b.setAttribute("role", "menuitem");
+    if (it.disabled) b.setAttribute("aria-disabled", "true");
+    b.tabIndex = -1;
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = it.label;
+    const hk = document.createElement("span");
+    hk.className = "hk";
+    hk.textContent = String(it.hotkey);
+    b.append(label, hk);
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      run(it);
+    });
+    menu.appendChild(b);
+    return b;
+  });
+  let focused = -1;
+  const setFocus = (i) => {
+    focused = i;
+    nodes.forEach((n, j) => n.classList.toggle("focus", j === i));
+  };
+  const step = (dir) => {
+    const n = items.length;
+    for (let k = 1; k <= n; k++) {
+      const i = (((focused < 0 ? (dir > 0 ? -1 : 0) : focused) + dir * k) % n + n) % n;
+      if (!items[i].disabled) return setFocus(i);
+    }
+  };
+  function run(it) {
+    if (it.disabled) return;
+    close();
+    it.action();
+  }
+  const onKey = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      step(e.key === "ArrowDown" ? 1 : -1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (focused >= 0) run(items[focused]);
+    } else if (/^[1-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      const it = items.find((x) => x.hotkey === +e.key);
+      if (it) run(it);
+    }
+  };
+  const onDown = (e) => {
+    if (!menu.contains(e.target)) close();
+  };
+  const onGone = () => close();
+  function close() {
+    if (current !== handle) return;
+    current = null;
+    document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("pointerdown", onDown, true);
+    window.removeEventListener("blur", onGone);
+    window.removeEventListener("resize", onGone);
+    menu.remove();
+  }
+  const handle = { close };
+  current = handle;
+  document.addEventListener("keydown", onKey, true);
+  document.addEventListener("pointerdown", onDown, true);
+  window.addEventListener("blur", onGone);
+  window.addEventListener("resize", onGone);
+
+  rootEl().appendChild(menu);
+  // внутри окна: после вставки известен размер
+  const r = menu.getBoundingClientRect();
+  const x = Math.max(0, Math.min(screenPt.x, innerWidth - r.width));
+  const y = Math.max(0, Math.min(screenPt.y, innerHeight - r.height));
+  menu.style.left = x + "px";
+  menu.style.top = y + "px";
+  requestAnimationFrame(() => menu.classList.add("open"));
+  return close;
+}
+
+// ---------- обвязка: события, действия ----------
+export function attachContextMenus({ store, conn, selection, canvas, canvasEl, listEl, dnd, overlayRoot }) {
+  const toast = (text, kind) => showToast(text, overlayRoot, undefined, kind);
+  const fail = (e) => toast(e && e.message ? e.message : String(e));
+  const send = (type, payload) => conn.send(type, payload).catch(fail);
+
+  async function copy(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // запасной путь, если буфер обмена запрещён политикой страницы
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;left:-9999px;top:0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand && document.execCommand("copy");
+      ta.remove();
+      if (!ok) return toast("Не удалось скопировать");
+    }
+    toast("Скопировано", "info");
+  }
+
+  const trashGroup = () => store.groups().find((g) => g.kind === "trash");
+
+  // Ярлык появляется в store по патчу сервера; подсвечиваем его, как только он там окажется.
+  function revealNewLink(known, targetId, containerId) {
+    let stop = null;
+    const find = () => store.links().find(
+      (l) => !known.has(l.id) && l.target_group_id === targetId && l.container_group_id === containerId);
+    const tryReveal = () => {
+      const l = find();
+      if (!l) return false;
+      if (stop) stop();
+      canvas.revealLink(l.id);
+      return true;
+    };
+    if (tryReveal()) return;
+    stop = store.subscribe(tryReveal);
+    setTimeout(() => stop && stop(), 5000);
+  }
+
+  const actions = {
+    openFile: (f) => send("shell.open", { file_id: f.id }),
+    reveal: (f) => send("shell.reveal", { file_id: f.id }),
+    properties: (f) => send("shell.properties", { file_id: f.id }),
+    unassign: (_f, ids) => dnd.assignFiles(ids, null),
+    trash: (_f, ids) => {
+      const t = trashGroup();
+      if (t) dnd.assignFiles(ids, t.id, "files.trash");
+      else send("files.trash", { file_ids: ids });
+    },
+    copyPath: (_f, ids) => copy(ids.map((id) => (store.file(id) || {}).path).filter(Boolean).join("\n")),
+    async newSubgroup(g) {
+      const name = await modal.prompt("Название подгруппы:", "");
+      if (name === null || !name.trim()) return;
+      send("group.create", { parent_id: g.id, name: name.trim(), x: 0, y: 0 });
+    },
+    async rename(g) {
+      const name = await modal.prompt("Новое название группы:", g.name);
+      if (name === null || !name.trim() || name.trim() === g.name) return;
+      send("group.update", { id: g.id, name: name.trim() });
+    },
+    async color(g) {
+      const c = await modal.pickColor(g.color ?? null);
+      if (c === undefined || c === (g.color ?? null)) return;
+      send("group.update", { id: g.id, color: c });
+    },
+    makeLink(g) {
+      const container = g.parent_id != null ? g.parent_id : g.id;
+      const known = new Set(store.links().map((l) => l.id));
+      conn.send("link.create", { target_group_id: g.id, container_group_id: container })
+        .then(() => revealNewLink(known, g.id, container), fail);
+    },
+    async disband(g) {
+      const where = g.parent_id != null ? "в родительскую группу" : "в нераспределённые";
+      const ok = await modal.confirm(`Расформировать группу „${g.name}“? Файлы перейдут ${where}`, { danger: true, okLabel: "Расформировать" });
+      if (ok) send("group.disband", { id: g.id });
+    },
+    toggleCollapse: (g) => canvas.toggleCollapse(g.id),
+    gotoTarget: (l) => canvas.focusGroup(l.target_group_id),
+    deleteLink: (l) => send("link.delete", { id: l.id }),
+  };
+
+  function show(e, kind, entity, ids) {
+    const items = menuFor(kind, entity, store, {
+      count: ids ? ids.length : 1,
+      act: (name, ent) => actions[name](ent, ids),
+    });
+    openMenu({ x: e.clientX, y: e.clientY }, items);
+  }
+
+  function fileMenu(e, id) {
+    const f = store.file(id);
+    if (!f) return;
+    if (!selection.has(id)) {
+      selection.set([id]);
+      selection.setAnchor(id);
+    }
+    show(e, "file", f, selection.ids().filter((i) => store.file(i)));
+  }
+
+  canvasEl.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const t = e.target.closest ? e.target.closest(".card, .group") : null;
+    if (t && t.classList.contains("card-file")) return fileMenu(e, +t.dataset.id);
+    if (t && t.classList.contains("card-link")) {
+      const l = store.links().find((x) => x.id === +t.dataset.id);
+      return l && show(e, "link", l);
+    }
+    let gid = t && t.classList.contains("group") ? +t.dataset.id : null;
+    if (gid === null) {
+      const r = canvasEl.getBoundingClientRect();
+      gid = canvas.groupAt({ x: e.clientX - r.left, y: e.clientY - r.top });
+    }
+    const g = gid !== null ? store.group(gid) : null;
+    if (g) show(e, "group", g);
+  });
+
+  listEl.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const row = e.target.closest && e.target.closest(".vl-row");
+    if (row && row.dataset.id) fileMenu(e, +row.dataset.id);
+  });
+
+  return { actions };
+}

@@ -28,10 +28,10 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
 
   function onDown(e, source) {
     if (e.button !== 0 || press) return;
-    const el = e.target.closest && e.target.closest(source === "canvas" ? ".card-file" : ".vl-row");
+    const el = e.target.closest && e.target.closest(source === "canvas" ? ".card-file, .card-link" : ".vl-row");
     if (!el || !el.dataset.id) return;
     press = {
-      id: +el.dataset.id, source, el, x: e.clientX, y: e.clientY,
+      id: +el.dataset.id, source, el, link: el.classList.contains("card-link"), x: e.clientX, y: e.clientY,
       mods: { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey },
     };
     document.addEventListener("pointermove", onMove);
@@ -54,6 +54,16 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
   }
 
   function startDrag() {
+    if (press.link) {
+      const ghost = document.createElement("div");
+      ghost.className = "drag-ghost";
+      overlayRoot.appendChild(ghost);
+      const l = store.links().find((x) => x.id === press.id);
+      const t = l && store.group(l.target_group_id);
+      ghost.textContent = "Ярлык «" + (t ? t.name : "?") + "»";
+      drag = { link: press.id, ids: [], ghost, from: press.el.getBoundingClientRect(), clone: press.el.cloneNode(true) };
+      return;
+    }
     // карточка вне выделения — перетаскивается (и выделяется) только она
     if (!selection.has(press.id)) {
       selection.set([press.id]);
@@ -103,14 +113,17 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     const p = press;
     if (!drag) {
       cleanup();
+      if (p.link) return;
       handleClick(selection, p.id, p.mods, p.source === "list" ? listIds() : null);
       return;
     }
     const target = dropTarget(e.clientX, e.clientY);
-    const ids = drag.ids;
-    const { from, clone } = drag;
+    const { ids, from, clone, link } = drag;
     cleanup();
-    if (target) drop(ids, target, from, clone);
+    if (!target) return;
+    if (link !== undefined) {
+      if (target.type === "group") dropLink(link, target, from, clone);
+    } else drop(ids, target, from, clone);
   }
 
   function onKey(e) {
@@ -154,19 +167,39 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     setTimeout(done, FLIGHT_MS + 300);
   }
 
-  // Оптимистично: сразу в store, на ошибке — откат и уведомление.
-  function drop(ids, target, from, clone) {
-    const gid = target.type === "group" ? target.id : null;
+  // Оптимистично: сразу в store, на ошибке — откат и уведомление. type: files.assign | files.trash.
+  function assignFiles(ids, gid, type = "files.assign") {
     const prev = ids.map((id) => store.file(id)).filter((f) => f && (f.group_id ?? null) !== gid);
-    if (!prev.length) return;
-    flight(clone, from, targetPoint(target));
+    if (!prev.length) return false;
     store.applyPatch({ upsert: { files: prev.map((f) => ({ ...f, group_id: gid })) } });
-    conn.send("files.assign", { file_ids: prev.map((f) => f.id), group_id: gid }).catch((err) => {
+    const file_ids = prev.map((f) => f.id);
+    conn.send(type, type === "files.trash" ? { file_ids } : { file_ids, group_id: gid }).catch((err) => {
       const back = rollbackFiles(prev, gid, (id) => store.file(id));
       if (back.length) store.applyPatch({ upsert: { files: back } });
       showToast("Не удалось перенести файлы: " + err.message, overlayRoot);
     });
+    return true;
   }
 
-  return { cancel: cleanup };
+  function drop(ids, target, from, clone) {
+    const gid = target.type === "group" ? target.id : null;
+    const to = targetPoint(target);
+    if (assignFiles(ids, gid)) flight(clone, from, to);
+  }
+
+  // Ярлык на группу: link.move, оптимистично, на ошибке — откат.
+  function dropLink(id, target, from, clone) {
+    const l = store.links().find((x) => x.id === id);
+    if (!l || l.container_group_id === target.id) return;
+    flight(clone, from, targetPoint(target));
+    const was = l.container_group_id;
+    store.applyPatch({ upsert: { links: [{ ...l, container_group_id: target.id }] } });
+    conn.send("link.move", { id, container_group_id: target.id }).catch((err) => {
+      const cur = store.links().find((x) => x.id === id);
+      if (cur && cur.container_group_id === target.id) store.applyPatch({ upsert: { links: [{ ...cur, container_group_id: was }] } });
+      showToast("Не удалось перенести ярлык: " + err.message, overlayRoot);
+    });
+  }
+
+  return { cancel: cleanup, assignFiles };
 }

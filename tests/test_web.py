@@ -26,8 +26,8 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _serve(db_path):
-    app = create_app(db_path, WEB_DIR, start_scanner=False)
+def _serve(db_path, **kw):
+    app = create_app(db_path, WEB_DIR, start_scanner=False, **kw)
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     th = threading.Thread(target=server.run, daemon=True)
@@ -207,8 +207,6 @@ def test_canvas_culling_on_demo_data(demo_url, cdp_page):
 DBLCLICK_SETUP_JS = """(async () => {
   const app = window.__app;
   if (!app || !app.store.files().length || !document.querySelector('.world .group')) return null;
-  window.__prompts = 0;
-  window.prompt = () => { window.__prompts++; return null; };
   app.camera.set({ x: -100, y: -100, zoom: 1 });
   await new Promise((r) => requestAnimationFrame(() => r()));
   const r = document.getElementById('canvas').getBoundingClientRect();
@@ -231,9 +229,9 @@ def test_dblclick_new_group_only_on_empty_space(demo_url, cdp_page):
     pts = _wait_canvas(cdp_page, demo_url + "/", DBLCLICK_SETUP_JS)
     assert pts, "полотно не отрисовалось"
     _real_dblclick(cdp_page, *pts["group"])
-    assert cdp_page.eval("window.__prompts") == 0
+    assert cdp_page.eval("document.querySelectorAll('.modal').length") == 0
     _real_dblclick(cdp_page, *pts["empty"])
-    assert cdp_page.eval("window.__prompts") == 1
+    assert cdp_page.eval("document.querySelectorAll('.modal .modal-input').length") == 1
     assert not cdp_page.errors
 
 

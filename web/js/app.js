@@ -5,6 +5,7 @@ import { createCanvas } from "./canvas.js";
 import { createSelection, attachRubberBand, bindEscape } from "./selection.js";
 import { createSidebar } from "./sidebar.js";
 import { createDnd } from "./dnd.js";
+import { attachContextMenus } from "./menu.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -54,6 +55,12 @@ const dnd = createDnd({
   sidebarEl: document.getElementById("sidebar"),
   overlayRoot: document.getElementById("overlay-root"),
   listIds: sidebar.ids,
+});
+attachContextMenus({
+  store, conn, selection, canvas, dnd,
+  canvasEl: document.getElementById("canvas"),
+  listEl: document.getElementById("unsorted-list"),
+  overlayRoot: document.getElementById("overlay-root"),
 });
 window.__app = { store, conn, camera, canvas, selection, sidebar, dnd };
 
