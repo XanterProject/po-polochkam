@@ -1,0 +1,340 @@
+"""Репозиторий состояния: группы, файлы, теги, ярлыки, настройки."""
+import json
+import re
+import sqlite3
+
+TRASH_NAME = "!УДАЛЕНИЕ!"
+
+_FORBIDDEN_CHARS = re.compile(r'[\\/:*?"<>|]')
+_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+DEFAULT_SETTINGS = {
+    "sources": [],
+    "destination": None,
+    "scan_interval_min": 10,
+    "theme": "dark",
+    "camera": {"x": 0, "y": 0, "zoom": 1},
+}
+
+_GROUP_COLS = "id, parent_id, name, kind, x, y, color, collapsed"
+_FILE_COLS = "id, path, source_root, rel_path, name, ext, size, mtime_ns, group_id"
+_UPDATABLE_GROUP_FIELDS = {"name", "x", "y", "color", "collapsed", "parent_id"}
+
+
+class ValidationError(Exception):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+def _key(name: str) -> str:
+    return name.casefold()
+
+
+class State:
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        with self.conn:
+            row = self.conn.execute("SELECT id FROM groups WHERE kind='trash'").fetchone()
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO groups(parent_id, name, kind) VALUES (NULL, ?, 'trash')", (TRASH_NAME,)
+                )
+
+    # ---------- чтение ----------
+
+    def _group_dicts(self, where: str = "", params: tuple = ()) -> list:
+        rows = self.conn.execute(f"SELECT {_GROUP_COLS} FROM groups {where} ORDER BY id", params).fetchall()
+        tags: dict = {}
+        for r in self.conn.execute("SELECT group_id, tag_id FROM group_tags ORDER BY tag_id"):
+            tags.setdefault(r["group_id"], []).append(r["tag_id"])
+        return [
+            {
+                "id": r["id"], "parent_id": r["parent_id"], "name": r["name"], "kind": r["kind"],
+                "x": r["x"], "y": r["y"], "color": r["color"],
+                "collapsed": None if r["collapsed"] is None else bool(r["collapsed"]),
+                "tags": tags.get(r["id"], []),
+            }
+            for r in rows
+        ]
+
+    def _file_dicts(self, ids: list | None = None) -> list:
+        if ids is None:
+            rows = self.conn.execute(f"SELECT {_FILE_COLS} FROM files ORDER BY id").fetchall()
+        else:
+            if not ids:
+                return []
+            marks = ",".join("?" * len(ids))
+            rows = self.conn.execute(f"SELECT {_FILE_COLS} FROM files WHERE id IN ({marks})", ids).fetchall()
+            order = {fid: i for i, fid in enumerate(ids)}
+            rows.sort(key=lambda r: order[r["id"]])
+        tags: dict = {}
+        for r in self.conn.execute("SELECT file_id, tag_id FROM file_tags ORDER BY tag_id"):
+            tags.setdefault(r["file_id"], []).append(r["tag_id"])
+        return [{**{k: r[k] for k in r.keys()}, "tags": tags.get(r["id"], [])} for r in rows]
+
+    def _group(self, gid: int) -> dict:
+        found = self._group_dicts("WHERE id=?", (gid,))
+        if not found:
+            raise ValidationError("Группа не найдена")
+        return found[0]
+
+    def snapshot(self) -> dict:
+        """Без ключа `scan` — его добавляет сервер."""
+        return {
+            "settings": self.get_settings(),
+            "groups": self._group_dicts(),
+            "files": self._file_dicts(),
+            "tags": [dict(r) for r in self.conn.execute("SELECT id, name FROM tags ORDER BY id")],
+            "links": [
+                dict(r)
+                for r in self.conn.execute("SELECT id, target_group_id, container_group_id FROM links ORDER BY id")
+            ],
+        }
+
+    # ---------- настройки ----------
+
+    def get_settings(self) -> dict:
+        out = json.loads(json.dumps(DEFAULT_SETTINGS))
+        for r in self.conn.execute("SELECT key, value FROM settings"):
+            if r["key"] in out:
+                out[r["key"]] = json.loads(r["value"])
+        return out
+
+    def set_settings(self, **kw) -> dict:
+        for k, v in kw.items():
+            if k not in DEFAULT_SETTINGS:
+                raise ValidationError(f"Неизвестная настройка: {k}")
+            if k == "theme" and v not in ("dark", "light"):
+                raise ValidationError("Тема должна быть «dark» или «light»")
+            if k == "scan_interval_min" and (not isinstance(v, int) or isinstance(v, bool) or v < 1):
+                raise ValidationError("Интервал сканирования должен быть целым числом минут не меньше 1")
+            if k == "sources" and (not isinstance(v, list) or not all(isinstance(s, str) for s in v)):
+                raise ValidationError("Источники должны быть списком путей")
+            if k == "destination" and v is not None and not isinstance(v, str):
+                raise ValidationError("Назначение должно быть путём или пустым")
+            if k == "camera" and not (isinstance(v, dict) and {"x", "y", "zoom"} <= set(v)):
+                raise ValidationError("Камера должна содержать x, y и zoom")
+        with self.conn:
+            for k, v in kw.items():
+                self.conn.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, json.dumps(v, ensure_ascii=False)),
+                )
+        return self.get_settings()
+
+    # ---------- группы ----------
+
+    def trash_group_id(self) -> int:
+        return self.conn.execute("SELECT id FROM groups WHERE kind='trash'").fetchone()["id"]
+
+    def _validate_name(self, name: str, parent_id, exclude_id=None) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValidationError("Название группы не может быть пустым")
+        if _FORBIDDEN_CHARS.search(name):
+            raise ValidationError('Название группы не может содержать символы \\ / : * ? " < > |')
+        if name.endswith(".") or name.endswith(" "):
+            raise ValidationError("Название группы не может оканчиваться точкой или пробелом")
+        if name.split(".")[0].strip().upper() in _RESERVED:
+            raise ValidationError(f"Название «{name}» зарезервировано Windows")
+        for r in self.conn.execute(
+            "SELECT id, name FROM groups WHERE parent_id IS ?", (parent_id,)
+        ):
+            if r["id"] != exclude_id and _key(r["name"]) == _key(name):
+                raise ValidationError(f"Группа «{r['name']}» уже существует на этом уровне")
+
+    def _check_parent(self, parent_id) -> None:
+        if parent_id is None:
+            return
+        row = self.conn.execute("SELECT kind FROM groups WHERE id=?", (parent_id,)).fetchone()
+        if row is None:
+            raise ValidationError("Родительская группа не найдена")
+        if row["kind"] == "trash":
+            raise ValidationError("В группу «!УДАЛЕНИЕ!» нельзя вкладывать подгруппы")
+
+    def create_group(self, name, parent_id=None, x=0.0, y=0.0) -> dict:
+        self._check_parent(parent_id)
+        self._validate_name(name, parent_id)
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO groups(parent_id, name, kind, x, y) VALUES (?, ?, 'user', ?, ?)",
+                (parent_id, name, float(x), float(y)),
+            )
+        return self._group(cur.lastrowid)
+
+    def update_group(self, id, **fields) -> dict:
+        unknown = set(fields) - _UPDATABLE_GROUP_FIELDS
+        if unknown:
+            raise ValidationError(f"Нельзя изменить поле: {', '.join(sorted(unknown))}")
+        g = self._group(id)
+        if g["kind"] == "trash" and ({"name", "parent_id"} & set(fields)):
+            raise ValidationError("Группу «!УДАЛЕНИЕ!» нельзя переименовать или переместить")
+        new_parent = fields.get("parent_id", g["parent_id"])
+        new_name = fields.get("name", g["name"])
+        if "parent_id" in fields:
+            self._check_parent(new_parent)
+            cur = new_parent
+            while cur is not None:
+                if cur == id:
+                    raise ValidationError("Нельзя вложить группу в саму себя или в свою подгруппу")
+                cur = self.conn.execute("SELECT parent_id FROM groups WHERE id=?", (cur,)).fetchone()["parent_id"]
+        if "name" in fields or "parent_id" in fields:
+            self._validate_name(new_name, new_parent, exclude_id=id)
+        values = dict(fields)
+        if "collapsed" in values and values["collapsed"] is not None:
+            values["collapsed"] = int(bool(values["collapsed"]))
+        if values:
+            cols = ", ".join(f"{k}=?" for k in values)
+            with self.conn:
+                self.conn.execute(f"UPDATE groups SET {cols} WHERE id=?", (*values.values(), id))
+        return self._group(id)
+
+    def disband_group(self, id) -> dict:
+        g = self._group(id)
+        if g["kind"] == "trash":
+            raise ValidationError("Группу «!УДАЛЕНИЕ!» нельзя расформировать")
+        parent = g["parent_id"]
+        child_ids = [r["id"] for r in self.conn.execute("SELECT id FROM groups WHERE parent_id=?", (id,))]
+        taken = {
+            _key(r["name"])
+            for r in self.conn.execute("SELECT name FROM groups WHERE parent_id IS ? AND id<>?", (parent, id))
+        }
+        for r in self.conn.execute("SELECT name FROM groups WHERE parent_id=?", (id,)):
+            if _key(r["name"]) in taken:
+                raise ValidationError(
+                    f"Нельзя расформировать: на уровне выше уже есть группа «{r['name']}»"
+                )
+        file_ids = [r["id"] for r in self.conn.execute("SELECT id FROM files WHERE group_id=?", (id,))]
+        link_ids = [
+            r["id"]
+            for r in self.conn.execute(
+                "SELECT id FROM links WHERE target_group_id=? OR container_group_id=? ORDER BY id", (id, id)
+            )
+        ]
+        with self.conn:
+            self.conn.execute("UPDATE groups SET parent_id=? WHERE parent_id=?", (parent, id))
+            self.conn.execute("UPDATE files SET group_id=? WHERE group_id=?", (parent, id))
+            self.conn.execute("DELETE FROM links WHERE target_group_id=? OR container_group_id=?", (id, id))
+            self.conn.execute("DELETE FROM groups WHERE id=?", (id,))
+        children = [self._group(c) for c in child_ids]
+        return {
+            "upsert": {"groups": children, "files": self._file_dicts(file_ids)},
+            "remove": {"groups": [id], "links": link_ids},
+        }
+
+    def group_path(self, id) -> list:
+        path = []
+        cur = id
+        while cur is not None:
+            row = self.conn.execute("SELECT name, parent_id FROM groups WHERE id=?", (cur,)).fetchone()
+            if row is None:
+                raise ValidationError("Группа не найдена")
+            path.append(row["name"])
+            cur = row["parent_id"]
+        return path[::-1]
+
+    # ---------- файлы ----------
+
+    def assign_files(self, file_ids, group_id) -> list:
+        file_ids = list(file_ids)
+        if group_id is not None:
+            self._group(group_id)
+        with self.conn:
+            self.conn.executemany("UPDATE files SET group_id=? WHERE id=?", [(group_id, f) for f in file_ids])
+        return self._file_dicts(file_ids)
+
+    # ---------- теги ----------
+
+    def _tag(self, tag_id) -> dict:
+        row = self.conn.execute("SELECT id, name FROM tags WHERE id=?", (tag_id,)).fetchone()
+        if row is None:
+            raise ValidationError("Тег не найден")
+        return dict(row)
+
+    def _validate_tag_name(self, name, exclude_id=None) -> str:
+        if not isinstance(name, str) or not name.strip():
+            raise ValidationError("Название тега не может быть пустым")
+        name = name.strip()
+        for r in self.conn.execute("SELECT id, name FROM tags"):
+            if r["id"] != exclude_id and _key(r["name"]) == _key(name):
+                raise ValidationError(f"Тег «{r['name']}» уже существует")
+        return name
+
+    def create_tag(self, name) -> dict:
+        name = self._validate_tag_name(name)
+        with self.conn:
+            cur = self.conn.execute("INSERT INTO tags(name) VALUES (?)", (name,))
+        return self._tag(cur.lastrowid)
+
+    def update_tag(self, id, name) -> dict:
+        self._tag(id)
+        name = self._validate_tag_name(name, exclude_id=id)
+        with self.conn:
+            self.conn.execute("UPDATE tags SET name=? WHERE id=?", (name, id))
+        return self._tag(id)
+
+    def delete_tag(self, id) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM tags WHERE id=?", (id,))
+
+    def _tag_target(self, tag_id, target, ids) -> tuple:
+        self._tag(tag_id)
+        if target == "group":
+            ids = list(ids)
+            for gid in ids:
+                if self._group(gid)["kind"] == "trash":
+                    raise ValidationError("Группе «!УДАЛЕНИЕ!» нельзя ставить теги")
+            return "group_tags", "group_id", ids
+        if target == "file":
+            return "file_tags", "file_id", list(ids)
+        raise ValidationError("Тег можно назначить только группе или файлу")
+
+    def attach_tag(self, tag_id, target, ids) -> None:
+        table, col, ids = self._tag_target(tag_id, target, ids)
+        with self.conn:
+            self.conn.executemany(
+                f"INSERT OR IGNORE INTO {table}({col}, tag_id) VALUES (?, ?)", [(i, tag_id) for i in ids]
+            )
+
+    def detach_tag(self, tag_id, target, ids) -> None:
+        table, col, ids = self._tag_target(tag_id, target, ids)
+        with self.conn:
+            self.conn.executemany(f"DELETE FROM {table} WHERE {col}=? AND tag_id=?", [(i, tag_id) for i in ids])
+
+    # ---------- ярлыки ----------
+
+    def _link(self, link_id) -> dict:
+        row = self.conn.execute(
+            "SELECT id, target_group_id, container_group_id FROM links WHERE id=?", (link_id,)
+        ).fetchone()
+        if row is None:
+            raise ValidationError("Ярлык не найден")
+        return dict(row)
+
+    def _check_link_groups(self, target_id, container_id) -> None:
+        for gid in (target_id, container_id):
+            if self._group(gid)["kind"] == "trash":
+                raise ValidationError("Ярлыки на группу «!УДАЛЕНИЕ!» и внутри неё невозможны")
+        if target_id == container_id:
+            raise ValidationError("Нельзя положить ярлык группы в неё саму")
+
+    def create_link(self, target_group_id, container_group_id) -> dict:
+        self._check_link_groups(target_group_id, container_group_id)
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO links(target_group_id, container_group_id) VALUES (?, ?)",
+                (target_group_id, container_group_id),
+            )
+        return self._link(cur.lastrowid)
+
+    def move_link(self, id, container_group_id) -> dict:
+        link = self._link(id)
+        self._check_link_groups(link["target_group_id"], container_group_id)
+        with self.conn:
+            self.conn.execute("UPDATE links SET container_group_id=? WHERE id=?", (container_group_id, id))
+        return self._link(id)
+
+    def delete_link(self, id) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM links WHERE id=?", (id,))
