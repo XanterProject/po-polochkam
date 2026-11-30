@@ -26,6 +26,8 @@ PLAN_CHANGED = "План изменился — проверьте ещё раз
 NO_TOKEN = "Не указан токен плана: сначала выполните предпросмотр"
 PENDING_RUN = "Сначала продолжите или отмените прерванное применение"
 SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
+SCAN_BRAKE = ("Сканирование пропустило удаление {n} меток: слишком много файлов пропало сразу. "
+              "Проверьте доступность шары.")
 
 
 def to_unc(path: str) -> str:
@@ -129,6 +131,8 @@ class Hub:
         await self.broadcast({"type": "scan_progress", "running": False, "scanned": self.scanned})
         if failure:
             await self.broadcast({"type": "error", "message": failure})
+        if result and result.skipped_removals:
+            await self.broadcast({"type": "error", "message": SCAN_BRAKE.format(n=result.skipped_removals)})
         if result and (result.added or result.removed or result.relinked or result.updated):
             await self.broadcast(self.snapshot_msg())
 

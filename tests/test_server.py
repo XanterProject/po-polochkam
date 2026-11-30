@@ -473,3 +473,70 @@ def test_pending_run_blocks_apply_and_can_be_abandoned(make_client, tmp_path):
             ws2.receive_json()
             ws2.send_json({"type": "nothing"})
             assert recv_type(ws2, "error")  # resume_available не приходит
+
+
+# ---------- финальное ревью ----------
+
+
+def _wait_scan_done(ws):
+    """Ждёт scan_progress running=False после запроса; возвращает пропущенные сообщения."""
+    seen = []
+    for _ in range(50):
+        m = ws.receive_json()
+        seen.append(m)
+        if m["type"] == "scan_progress" and not m["running"]:
+            return seen
+    raise AssertionError("скан не закончился")
+
+
+def test_destination_change_after_apply_keeps_labels_and_moves_to_new_dest(make_client, tmp_path):
+    src, d1, d2 = tmp_path / "src", tmp_path / "d1", tmp_path / "d2"
+    for d in (src, d1, d2):
+        d.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            fid, gid = _setup_one_file(ws, src, d1)
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            recv_type(ws, "patch")
+            ws.send_json({"type": "apply.run", "req": 2, "token": preview_token(ws)})
+            assert recv_type(ws, "apply_result")["failed"] == []
+            recv_type(ws, "snapshot")
+            assert (d1 / "Г" / "a.txt").exists()
+
+            ws.send_json({"type": "settings.set", "req": 3, "destination": str(d2)})
+            recv_type(ws, "ack")
+            _wait_scan_done(ws)
+            files = c.app.state.hub.state.file_dicts()
+            assert [(f["id"], f["group_id"]) for f in files] == [(fid, gid)]
+
+            ws.send_json({"type": "apply.preview", "req": 4})
+            assert recv_type(ws, "apply_preview")["summary"]["moves"] == 1
+            ws.send_json({"type": "apply.run", "req": 5, "token": preview_token(ws)})
+            assert recv_type(ws, "apply_result")["failed"] == []
+            assert (d2 / "Г" / "a.txt").exists() and not (d1 / "Г" / "a.txt").exists()
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_scan_brake_broadcasts_error(make_client, monkeypatch):
+    monkeypatch.setattr(scanner, "scan", lambda *a, **k: scanner.ScanResult(skipped_removals=77))
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            _wait_scan_done(ws)
+            ws.send_json({"type": "nope", "req": 1})  # маркер конца: ответ на него придёт последним
+            errors = []
+            while True:
+                m = ws.receive_json()
+                if m["type"] == "error" and m.get("req") == 1:
+                    break
+                if m["type"] == "error":
+                    errors.append(m)
+            assert [e["message"] for e in errors] == [
+                "Сканирование пропустило удаление 77 меток: слишком много файлов "
+                "пропало сразу. Проверьте доступность шары."]
+            assert "req" not in errors[0]
+        finally:
+            ws.__exit__(None, None, None)
