@@ -64,6 +64,22 @@ def recv_type(ws, typ):
     raise AssertionError(f"нет сообщения {typ}")
 
 
+def set_paths(ws, req, **fields):
+    """settings.set с путями; если идёт стартовый скан — повторить, пока не примут."""
+    import time
+    for _ in range(200):
+        ws.send_json({"type": "settings.set", "req": req, **fields})
+        while True:
+            m = ws.receive_json()
+            if m.get("req") == req and m["type"] in ("ack", "error"):
+                break
+        if m["type"] == "ack":
+            return m
+        assert m["message"] == "Идёт сканирование, подождите", m
+        time.sleep(0.05)
+    raise AssertionError("скан не закончился")
+
+
 def connect(client):
     ws = client.websocket_connect("/ws")
     ws.__enter__()
@@ -198,8 +214,7 @@ def test_scan_apply_and_shell(make_client, shell, tmp_path):
     with make_client(start_scanner=True) as c:
         ws, _ = connect(c)
         try:
-            ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
-            recv_type(ws, "ack")
+            set_paths(ws, 1, sources=[str(src)], destination=str(dest))
             snap = recv_type(ws, "snapshot")
             while not snap["files"]:
                 ws.send_json({"type": "scan.now"})
@@ -267,6 +282,42 @@ def test_apply_rejected_while_scanning(make_client, monkeypatch, tmp_path):
                 ws.send_json({"type": t, "req": 3, "run_id": 1})
                 err = recv_type(ws, "error")
                 assert err["message"] == "Идёт сканирование, подождите" and err["req"] == 3
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+
+
+def test_paths_change_rejected_while_scanning(make_client, monkeypatch, tmp_path):
+    """Смена источников/назначения во время скана отклоняется: иначе скан
+    вставит заново записи только что убранного источника (гонка)."""
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(10)
+        return scanner.ScanResult()
+
+    monkeypatch.setattr(scanner, "scan", slow)
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            assert started.wait(10)
+            before = c.app.state.hub.state.get_settings()
+            for i, fields in enumerate(({"sources": [str(tmp_path / "s")]},
+                                        {"destination": str(tmp_path / "d")}), start=10):
+                ws.send_json({"type": "settings.set", "req": i, **fields})
+                while True:  # ответ на этот запрос: ack или error
+                    reply = ws.receive_json()
+                    if reply.get("req") == i and reply["type"] in ("ack", "error"):
+                        break
+                assert reply["type"] == "error", reply
+                assert reply["message"] == "Идёт сканирование, подождите"
+            after = c.app.state.hub.state.get_settings()
+            assert after["sources"] == before["sources"]
+            assert after["destination"] == before["destination"]
+            # прочие настройки во время скана менять можно
+            ws.send_json({"type": "settings.set", "req": 20, "theme": "light"})
+            assert recv_type(ws, "ack")["req"] == 20
         finally:
             release.set()
             ws.__exit__(None, None, None)
@@ -380,8 +431,7 @@ def test_running_instance(monkeypatch):
 
 
 def _setup_one_file(ws, src, dest):
-    ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
-    recv_type(ws, "ack")
+    set_paths(ws, 1, sources=[str(src)], destination=str(dest))
     snap = recv_type(ws, "snapshot")
     while not snap["files"]:
         ws.send_json({"type": "scan.now"})
@@ -508,8 +558,7 @@ def test_destination_change_after_apply_keeps_labels_and_moves_to_new_dest(make_
             recv_type(ws, "snapshot")
             assert (d1 / "Г" / "a.txt").exists()
 
-            ws.send_json({"type": "settings.set", "req": 3, "destination": str(d2)})
-            recv_type(ws, "ack")
+            set_paths(ws, 3, destination=str(d2))
             _wait_scan_done(ws)
             files = c.app.state.hub.state.file_dicts()
             assert [(f["id"], f["group_id"]) for f in files] == [(fid, gid)]
@@ -685,8 +734,7 @@ def test_apply_progress_broadcast_and_throttled(make_client, monkeypatch, tmp_pa
     with make_client(start_scanner=True) as c:
         ws, _ = connect(c)
         try:
-            ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
-            recv_type(ws, "ack")
+            set_paths(ws, 1, sources=[str(src)], destination=str(dest))
             snap = recv_type(ws, "snapshot")
             assert len(snap["files"]) == 3
             ws.send_json({"type": "apply.run", "req": 2, "token": preview_token(ws)})

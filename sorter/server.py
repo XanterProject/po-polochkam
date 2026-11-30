@@ -299,6 +299,10 @@ class Hub:
             return P(remove={"links": [m["id"]]})
         if t == "settings.set":
             fields = {k: v for k, v in m.items() if k not in ("type", "req")}
+            if self.scan_running and {"sources", "destination"} & set(fields):
+                # Скан уже обходит старые пути: смена сейчас вернула бы записи
+                # убранного источника (они вставились бы заново как новые).
+                raise ValidationError(BUSY_SCAN)
             cur = s.get_settings()
             srcs = fields.get("sources", cur["sources"])
             dest = fields.get("destination", cur["destination"])
