@@ -119,6 +119,11 @@ export function createStore() {
       const g = maps.groups.get(id);
       return ((g && g.tags) || []).map((t) => maps.tags.get(t)).filter(Boolean).sort(byName);
     },
+    fileTags(id) {
+      const f = maps.files.get(id);
+      return ((f && f.tags) || []).map((t) => maps.tags.get(t)).filter(Boolean).sort(byName);
+    },
+    sortedTags: () => [...maps.tags.values()].sort(byName),
     tagUsage: (tagId) => idx().usage.get(tagId) || 0,
     isCollapsed(id) {
       const g = maps.groups.get(id);

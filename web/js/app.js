@@ -6,6 +6,7 @@ import { createSelection, attachRubberBand, bindEscape } from "./selection.js";
 import { createSidebar } from "./sidebar.js";
 import { createDnd } from "./dnd.js";
 import { attachContextMenus } from "./menu.js";
+import { createTagsBar, attachChipDetach } from "./tagsbar.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -53,6 +54,7 @@ const dnd = createDnd({
   canvasEl: document.getElementById("canvas"),
   listEl: document.getElementById("unsorted-list"),
   sidebarEl: document.getElementById("sidebar"),
+  tagsEl: document.getElementById("tagsbar"),
   overlayRoot: document.getElementById("overlay-root"),
   listIds: sidebar.ids,
 });
@@ -62,6 +64,8 @@ attachContextMenus({
   listEl: document.getElementById("unsorted-list"),
   overlayRoot: document.getElementById("overlay-root"),
 });
+createTagsBar({ el: document.getElementById("tagsbar"), store, conn, overlayRoot: document.getElementById("overlay-root") });
+attachChipDetach({ canvasEl: document.getElementById("canvas"), conn, overlayRoot: document.getElementById("overlay-root") });
 window.__app = { store, conn, camera, canvas, selection, sidebar, dnd };
 
 let everConnected = false;

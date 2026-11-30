@@ -98,3 +98,25 @@ test("version bumps only on data changes; loaded after snapshot", () => {
   s.applyPatch({ upsert: { groups: [group(1, "H")] } });
   assertEq(s.version(), v + 1);
 });
+
+test("tagUsage zero after detach", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    groups: [group(1, "G", null, { tags: [1] })],
+    tags: [{ id: 1, name: "t" }],
+  }));
+  assertEq(s.tagUsage(1), 1);
+  s.applyPatch({ upsert: { groups: [group(1, "G", null, { tags: [] })] } });
+  assertEq(s.tagUsage(1), 0);
+});
+
+test("sortedTags and fileTags use ru collator", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    files: [file(1, "a", null, { tags: [3, 1, 99] })],
+    tags: [{ id: 1, name: "яблоко" }, { id: 2, name: "Арбуз" }, { id: 3, name: "тег10" }, { id: 4, name: "тег2" }],
+  }));
+  assertEq(s.sortedTags().map((t) => t.name), ["Арбуз", "тег2", "тег10", "яблоко"]);
+  assertEq(s.fileTags(1).map((t) => t.name), ["тег10", "яблоко"]);
+  assertEq(s.fileTags(5), []);
+});

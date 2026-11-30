@@ -21,13 +21,14 @@ export function rollbackFiles(prev, gid, getFile) {
 
 const inRect = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 
-export function createDnd({ store, conn, selection, canvas, camera, canvasEl, listEl, sidebarEl, overlayRoot, listIds }) {
+export function createDnd({ store, conn, selection, canvas, camera, canvasEl, listEl, sidebarEl, tagsEl, overlayRoot, listIds }) {
   let press = null;
   let drag = null;
   let hoverNode = null;
 
   function onDown(e, source) {
     if (e.button !== 0 || press) return;
+    if (e.target.closest && e.target.closest(".tag-x")) return;
     const el = e.target.closest && e.target.closest(source === "canvas" ? ".card-file, .card-link" : ".vl-row");
     if (!el || !el.dataset.id) return;
     press = {
@@ -201,5 +202,93 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     });
   }
 
-  return { cancel: cleanup, assignFiles };
+  // ---------- перетаскивание тега из строки тегов ----------
+  let tpress = null;
+  let tdrag = null;
+  let tHover = null;
+
+  // Цель тега: файл (карточка на полотне или строка панели) либо группа; корзина не принимает теги.
+  function tagTarget(x, y) {
+    const sb = sidebarEl.getBoundingClientRect();
+    if (inRect(sb, x, y)) {
+      const row = document.elementFromPoint(x, y);
+      const r = row && row.closest ? row.closest(".vl-row") : null;
+      return r && r.dataset.id ? { type: "file", id: +r.dataset.id, el: r } : null;
+    }
+    const r = canvasEl.getBoundingClientRect();
+    if (!inRect(r, x, y)) return null;
+    const pt = { x: x - r.left, y: y - r.top };
+    const fid = canvas.fileAt(pt);
+    if (fid !== null) return { type: "file", id: fid, el: canvasEl.querySelector(`.card-file[data-id="${fid}"]`) };
+    const gid = canvas.groupAt(pt);
+    const g = gid !== null ? store.group(gid) : null;
+    if (g && g.kind !== "trash") return { type: "group", id: gid, el: canvasEl.querySelector(`.group[data-id="${gid}"]`) };
+    return null;
+  }
+  function setTagHover(t) {
+    const el = t ? t.el : null;
+    if (el === tHover) return;
+    if (tHover) tHover.classList.remove("drop-target");
+    if (el) el.classList.add("drop-target");
+    tHover = el;
+  }
+  function tagCleanup() {
+    document.removeEventListener("pointermove", tagMove);
+    document.removeEventListener("pointerup", tagUp);
+    document.removeEventListener("pointercancel", tagCleanup);
+    document.removeEventListener("keydown", tagKey, true);
+    setTagHover(null);
+    if (tdrag) tdrag.ghost.remove();
+    tpress = null;
+    tdrag = null;
+  }
+  function tagMove(e) {
+    if (!tdrag) {
+      if (Math.hypot(e.clientX - tpress.x, e.clientY - tpress.y) < THRESHOLD) return;
+      const ghost = document.createElement("div");
+      ghost.className = "drag-ghost";
+      ghost.textContent = "# " + tpress.name;
+      overlayRoot.appendChild(ghost);
+      tdrag = { ghost };
+    }
+    tdrag.ghost.style.transform = `translate(${e.clientX + 14}px, ${e.clientY + 14}px)`;
+    setTagHover(tagTarget(e.clientX, e.clientY));
+  }
+  function tagUp(e) {
+    const p = tpress;
+    const was = !!tdrag;
+    const t = was ? tagTarget(e.clientX, e.clientY) : null;
+    tagCleanup();
+    if (t) attachTag(p.id, t);
+  }
+  function tagKey(e) {
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    tagCleanup();
+  }
+  // Файл из выделения -> тег всем выделенным файлам; иначе только этому файлу.
+  function attachTag(tagId, t) {
+    let ids = [t.id];
+    if (t.type === "file" && selection.has(t.id)) ids = selection.ids().filter((id) => store.file(id));
+    const has = t.type === "group" ? (id) => (store.group(id) || {}).tags : (id) => (store.file(id) || {}).tags;
+    ids = ids.filter((id) => !(has(id) || []).includes(tagId));
+    if (!ids.length) return;
+    conn.send("tag.attach", { tag_id: tagId, target: t.type, ids })
+      .catch((err) => showToast(err.message, overlayRoot));
+  }
+  if (tagsEl) {
+    tagsEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || tpress) return;
+      const chip = e.target.closest && e.target.closest(".tags-row .tag");
+      const tag = chip && store.tag(+chip.dataset.tag);
+      if (!tag) return;
+      tpress = { id: tag.id, name: tag.name, x: e.clientX, y: e.clientY };
+      document.addEventListener("pointermove", tagMove);
+      document.addEventListener("pointerup", tagUp);
+      document.addEventListener("pointercancel", tagCleanup);
+      document.addEventListener("keydown", tagKey, true);
+    });
+  }
+
+  return { cancel: () => (cleanup(), tagCleanup()), assignFiles };
 }

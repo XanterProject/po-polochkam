@@ -2,6 +2,7 @@
 import { layoutGroup, visibleBoxes } from "./layout.js";
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
+import { fillChips } from "./tagsbar.js";
 
 export const LOD_ZOOM = 0.35;
 const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
@@ -76,7 +77,7 @@ export function createCanvas(el, store, camera, conn) {
         '<span class="tags-slot"></span></div>';
     } else if (kind === "file") {
       n.className = "card card-file";
-      n.innerHTML = '<span class="card-name"></span><span class="ext-badge"></span><span class="tags-slot"></span>';
+      n.innerHTML = '<span class="card-name"></span><span class="tags-slot"></span><span class="ext-badge"></span>';
     } else {
       n.className = "card card-link";
       n.innerHTML = '<span class="link-arrow" aria-hidden="true">↗</span><span class="card-name"></span>';
@@ -102,7 +103,9 @@ export function createCanvas(el, store, camera, conn) {
     if (!g) return;
     const collapsed = store.isCollapsed(g.id);
     const count = store.groupFileCount(g.id); // вместе с подгруппами
-    const sig = [g.name, g.color, g.kind, collapsed, count, b.depth, lod].join("|");
+    const tags = store.groupTags(g.id);
+    const tsig = tags.map((t) => t.id + ":" + t.name).join(",");
+    const sig = [g.name, g.color, g.kind, collapsed, count, b.depth, lod, tsig].join("|");
     if (n._sig === sig) return;
     n._sig = sig;
     n.dataset.id = g.id;
@@ -117,12 +120,14 @@ export function createCanvas(el, store, camera, conn) {
     n.querySelector(".group-count").textContent = String(count);
     n.querySelector(".group-header").title = `${g.name} — файлов: ${count}`;
     n.querySelector(".chevron").textContent = collapsed ? "▸" : "▾";
+    fillChips(n.querySelector(".tags-slot"), tags);
   }
   function fillFile(n, b) {
     const f = store.file(b.id);
     if (!f) return;
     n.classList.toggle("selected", !!(api.isSelected && api.isSelected(f.id)));
-    const sig = f.name + "|" + f.ext;
+    const tags = store.fileTags(f.id);
+    const sig = f.name + "|" + f.ext + "|" + tags.map((t) => t.id + ":" + t.name).join(",");
     if (n._sig === sig) return;
     n._sig = sig;
     n.dataset.id = f.id;
@@ -131,6 +136,7 @@ export function createCanvas(el, store, camera, conn) {
     const badge = n.querySelector(".ext-badge");
     badge.textContent = extBadge(f.ext);
     badge.hidden = !f.ext;
+    fillChips(n.querySelector(".tags-slot"), tags);
   }
   function fillLink(n, b) {
     const l = linkById(b.id);
@@ -286,6 +292,7 @@ export function createCanvas(el, store, camera, conn) {
 
   el.addEventListener("pointerdown", (e) => {
     if (gesture || paused) return;
+    if (e.target.closest && e.target.closest(".tag-x")) return; // «×» на чипе — это клик, не жест
     const pt = localPt(e);
     if (e.button === 1) {
       e.preventDefault();
