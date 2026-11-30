@@ -1,0 +1,218 @@
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+
+from sorter.server import create_app
+
+
+class FakeShell:
+    def __init__(self):
+        self.calls = []
+        self.picked = r"C:\picked"
+
+    def open_file(self, p):
+        self.calls.append(("open", p))
+
+    def reveal(self, p):
+        self.calls.append(("reveal", p))
+
+    def properties(self, p):
+        self.calls.append(("properties", p))
+
+    def pick_folder(self, initial=None):
+        self.calls.append(("pick", initial))
+        return self.picked
+
+
+@pytest.fixture
+def shell():
+    return FakeShell()
+
+
+@pytest.fixture
+def web_dir(tmp_path):
+    d = tmp_path / "web"
+    d.mkdir()
+    (d / "index.html").write_text("<html></html>", encoding="utf-8")
+    return str(d)
+
+
+@pytest.fixture
+def make_client(tmp_path, web_dir, shell):
+    def _make(start_scanner=False):
+        app = create_app(str(tmp_path / "state.db"), web_dir, shell=shell, start_scanner=start_scanner)
+        return TestClient(app)
+
+    return _make
+
+
+@pytest.fixture
+def client(make_client):
+    with make_client() as c:
+        yield c
+
+
+def recv_type(ws, typ):
+    for _ in range(20):
+        m = ws.receive_json()
+        if m["type"] == typ:
+            return m
+    raise AssertionError(f"нет сообщения {typ}")
+
+
+def connect(client):
+    ws = client.websocket_connect("/ws")
+    ws.__enter__()
+    snap = ws.receive_json()
+    assert snap["type"] == "snapshot"
+    return ws, snap
+
+
+def test_snapshot_on_connect(client):
+    ws, snap = connect(client)
+    try:
+        assert set(snap) >= {"type", "settings", "groups", "files", "tags", "links", "scan"}
+        assert snap["scan"] == {"running": False, "scanned": 0}
+        assert [g["kind"] for g in snap["groups"]] == ["trash"]
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_mutation_acks_and_broadcasts_patch(client):
+    a, _ = connect(client)
+    b, _ = connect(client)
+    try:
+        a.send_json({"type": "group.create", "req": 7, "parent_id": None, "name": "Док", "x": 1, "y": 2})
+        ack = recv_type(a, "ack")
+        assert ack["req"] == 7
+        pa = recv_type(a, "patch")
+        pb = recv_type(b, "patch")
+        assert pa == pb
+        g = pb["upsert"]["groups"][0]
+        assert g["name"] == "Док" and g["x"] == 1
+    finally:
+        a.__exit__(None, None, None)
+        b.__exit__(None, None, None)
+
+
+def test_validation_error_returned(client):
+    ws, _ = connect(client)
+    try:
+        ws.send_json({"type": "group.create", "req": 1, "parent_id": None, "name": "a/b", "x": 0, "y": 0})
+        err = recv_type(ws, "error")
+        assert err["req"] == 1 and "символ" in err["message"]
+        ws.send_json({"type": "files.assign", "req": 2, "file_ids": [1], "group_id": 999})
+        err = recv_type(ws, "error")
+        assert err["req"] == 2
+        ws.send_json({"type": "link.create", "req": 3, "target_group_id": 998, "container_group_id": 999})
+        assert recv_type(ws, "error")["req"] == 3
+        ws.send_json({"type": "nope", "req": 4})
+        assert recv_type(ws, "error")["req"] == 4
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_source_inside_destination_rejected(client, tmp_path):
+    dest = str(tmp_path / "dest")
+    ws, _ = connect(client)
+    try:
+        for sources in ([dest], [os.path.join(dest, "inner")]):
+            ws.send_json({"type": "settings.set", "req": 1, "sources": sources, "destination": dest})
+            err = recv_type(ws, "error")
+            assert err["message"] == "Источник не может находиться внутри папки назначения"
+        ws.send_json({"type": "settings.set", "req": 2, "destination": dest, "sources": [str(tmp_path / "src")]})
+        assert recv_type(ws, "ack")["req"] == 2
+        patch = recv_type(ws, "patch")
+        assert patch["settings"]["destination"] == dest
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_preview_summary(client, tmp_path):
+    ws, _ = connect(client)
+    try:
+        ws.send_json({"type": "apply.preview", "req": 1})
+        assert recv_type(ws, "error")["message"] == "Не выбрана папка назначения"
+        ws.send_json({"type": "settings.set", "destination": str(tmp_path / "dest")})
+        recv_type(ws, "patch")
+        ws.send_json({"type": "apply.preview", "req": 2})
+        prev = recv_type(ws, "apply_preview")
+        assert prev["summary"] == {"moves": 0, "to_trash": 0, "to_unsorted": 0, "links": 0, "rmdirs": 0}
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200 and r.text == "sorter"
+    assert client.get("/").status_code == 200
+
+
+def test_tag_flow_and_delete_patch(client):
+    ws, _ = connect(client)
+    try:
+        ws.send_json({"type": "tag.create", "name": "т"})
+        tag = recv_type(ws, "patch")["upsert"]["tags"][0]
+        ws.send_json({"type": "group.create", "parent_id": None, "name": "Г", "x": 0, "y": 0})
+        gid = recv_type(ws, "patch")["upsert"]["groups"][0]["id"]
+        ws.send_json({"type": "tag.attach", "tag_id": tag["id"], "target": "group", "ids": [gid]})
+        assert recv_type(ws, "patch")["upsert"]["groups"][0]["tags"] == [tag["id"]]
+        ws.send_json({"type": "tag.delete", "id": tag["id"]})
+        p = recv_type(ws, "patch")
+        assert p["remove"]["tags"] == [tag["id"]]
+        assert p["upsert"]["groups"][0]["tags"] == []
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_links_and_trash(client):
+    ws, _ = connect(client)
+    try:
+        ids = []
+        for n in "АБ":
+            ws.send_json({"type": "group.create", "parent_id": None, "name": n, "x": 0, "y": 0})
+            ids.append(recv_type(ws, "patch")["upsert"]["groups"][0]["id"])
+        ws.send_json({"type": "link.create", "target_group_id": ids[0], "container_group_id": ids[1]})
+        link = recv_type(ws, "patch")["upsert"]["links"][0]
+        ws.send_json({"type": "link.delete", "id": link["id"]})
+        assert recv_type(ws, "patch")["remove"]["links"] == [link["id"]]
+    finally:
+        ws.__exit__(None, None, None)
+
+
+def test_scan_apply_and_shell(make_client, shell, tmp_path):
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
+            recv_type(ws, "ack")
+            snap = recv_type(ws, "snapshot")
+            while not snap["files"]:
+                ws.send_json({"type": "scan.now"})
+                snap = recv_type(ws, "snapshot")
+            fid = snap["files"][0]["id"]
+            ws.send_json({"type": "group.create", "parent_id": None, "name": "Г", "x": 0, "y": 0})
+            gid = recv_type(ws, "patch")["upsert"]["groups"][0]["id"]
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            assert recv_type(ws, "patch")["upsert"]["files"][0]["group_id"] == gid
+
+            ws.send_json({"type": "shell.reveal", "req": 5, "file_id": fid})
+            assert recv_type(ws, "ack")["req"] == 5
+            assert shell.calls[-1] == ("reveal", str(src / "a.txt"))
+            ws.send_json({"type": "shell.pick_folder", "req": 6})
+            picked = recv_type(ws, "picked")
+            assert picked["req"] == 6 and picked["path"] == r"C:\picked"
+
+            ws.send_json({"type": "apply.run", "req": 9})
+            res = recv_type(ws, "apply_result")
+            assert res["failed"] == [] and res["done"] >= 1
+            recv_type(ws, "snapshot")
+            assert (dest / "Г" / "a.txt").exists() and not (src / "a.txt").exists()
+        finally:
+            ws.__exit__(None, None, None)

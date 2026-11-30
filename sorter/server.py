@@ -1,0 +1,363 @@
+"""FastAPI-сервер: статика, WebSocket-протокол, фоновое сканирование, применение."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import ntpath
+import os
+import sqlite3
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import applier, db, scanner
+from . import shell as shell_module
+from .planner import build_plan
+from .state import State, ValidationError
+
+log = logging.getLogger(__name__)
+
+BUSY_APPLY = "Идёт применение"
+NOT_FOUND = "Объект не найден"
+SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
+
+
+def to_unc(path: str) -> str:
+    """UNC-путь для ярлыка: UNC как есть, буква диска -> через WNetGetUniversalName."""
+    if path.startswith("\\\\"):
+        return path
+    if len(path) >= 2 and path[1] == ":":
+        try:
+            import win32wnet
+
+            return win32wnet.WNetGetUniversalName(path, 1)
+        except Exception:  # noqa: BLE001 — локальный диск: путь как есть
+            return path
+    return path
+
+
+def _key(p: str) -> str:
+    return ntpath.normcase(ntpath.normpath(p))
+
+
+def _inside(path: str, root: str) -> bool:
+    p, r = _key(path), _key(root)
+    return p == r or p.startswith(r.rstrip("\\") + "\\")
+
+
+class Hub:
+    """Состояние сервера. Основное соединение с БД используется только из потока
+    event loop (обработчики коротки и синхронны, поэтому сериализованы самим loop);
+    сканирование и применение работают в потоках на СВОИХ соединениях (WAL)."""
+
+    def __init__(self, db_path: str, shell):
+        self.db_path = db_path
+        self.shell = shell
+        self.conn = db.connect(db_path)
+        self.state = State(self.conn)
+        self.log_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)), "logs")
+        self.clients: set[WebSocket] = set()
+        self.scan_running = False
+        self.scanned = 0
+        self.applying = False
+        self.scan_event: asyncio.Event | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    # ---------- рассылка ----------
+
+    def snapshot_msg(self) -> dict:
+        snap = self.state.snapshot()
+        snap["scan"] = {"running": self.scan_running, "scanned": self.scanned}
+        return {"type": "snapshot", **snap}
+
+    async def send(self, ws: WebSocket, msg: dict) -> None:
+        try:
+            await ws.send_json(msg)
+        except Exception:  # noqa: BLE001
+            self.clients.discard(ws)
+
+    async def broadcast(self, msg: dict) -> None:
+        for ws in list(self.clients):
+            await self.send(ws, msg)
+
+    def broadcast_threadsafe(self, msg: dict) -> None:
+        if self.loop is not None:
+            asyncio.run_coroutine_threadsafe(self.broadcast(msg), self.loop)
+
+    def request_scan(self) -> None:
+        if self.scan_event is not None:
+            self.scan_event.set()
+
+    # ---------- сканирование ----------
+
+    async def run_scan(self) -> None:
+        if self.scan_running:
+            return
+        if self.applying:
+            return
+        settings = self.state.get_settings()
+        sources, dest = settings["sources"], settings["destination"]
+        self.scan_running, self.scanned = True, 0
+        await self.broadcast({"type": "scan_progress", "running": True, "scanned": 0})
+
+        def progress(n: int) -> None:
+            self.scanned = n
+            self.broadcast_threadsafe({"type": "scan_progress", "running": True, "scanned": n})
+
+        def work():
+            conn = db.connect(self.db_path)
+            try:
+                return scanner.scan(conn, sources, dest, progress)
+            finally:
+                conn.close()
+
+        result = None
+        try:
+            result = await asyncio.to_thread(work)
+        except Exception:  # noqa: BLE001
+            log.exception("Сканирование не удалось")
+        finally:
+            self.scan_running = False
+        await self.broadcast({"type": "scan_progress", "running": False, "scanned": self.scanned})
+        if result and (result.added or result.removed or result.relinked or result.updated):
+            await self.broadcast(self.snapshot_msg())
+
+    async def scan_loop(self) -> None:
+        assert self.scan_event is not None
+        while True:
+            self.scan_event.clear()
+            try:
+                await self.run_scan()
+            except Exception:  # noqa: BLE001
+                log.exception("Ошибка цикла сканирования")
+            minutes = self.state.get_settings()["scan_interval_min"]
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.scan_event.wait(), timeout=minutes * 60)
+
+    # ---------- применение ----------
+
+    def _file_path(self, file_id) -> str:
+        row = self.conn.execute("SELECT path FROM files WHERE id=?", (file_id,)).fetchone()
+        if row is None:
+            raise ValidationError("Файл не найден")
+        return row["path"]
+
+    async def _apply(self, make_run) -> None:
+        """make_run(conn) -> run_id; выполняется в потоке. Блокирует мутации и сканы."""
+        try:  # флаг applying уже выставлен вызывающим
+            def work():
+                conn = db.connect(self.db_path)
+                try:
+                    run_id = make_run(conn)
+                    return applier.execute(conn, run_id, applier.RealFs(), log_dir=self.log_dir)
+                finally:
+                    conn.close()
+
+            result = await asyncio.to_thread(work)
+        finally:
+            self.applying = False
+        await self.broadcast({"type": "apply_result", "done": result.done, "failed": result.failed,
+                              "removed_dirs": result.removed_dirs})
+        await self.broadcast(self.snapshot_msg())
+
+    # ---------- патчи ----------
+
+    def _groups_by_ids(self, ids: list) -> list:
+        if not ids:
+            return []
+        return self.state._group_dicts(f"WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+
+    @staticmethod
+    def _patch(upsert=None, remove=None, settings=None) -> dict:
+        msg: dict = {"type": "patch", "upsert": {k: v for k, v in (upsert or {}).items() if v},
+                     "remove": {k: v for k, v in (remove or {}).items() if v}}
+        if settings is not None:
+            msg["settings"] = settings
+        return msg
+
+    def mutate(self, t: str, m: dict) -> dict | None:
+        """Выполняет мутацию, возвращает patch (или None). Бросает ValidationError."""
+        s = self.state
+        P = self._patch
+        if t == "group.create":
+            g = s.create_group(m["name"], m.get("parent_id"), m.get("x", 0), m.get("y", 0))
+            return P({"groups": [g]})
+        if t == "group.update":
+            fields = {k: m[k] for k in ("name", "x", "y", "color", "collapsed") if k in m}
+            return P({"groups": [s.update_group(m["id"], **fields)]})
+        if t == "group.disband":
+            p = s.disband_group(m["id"])
+            return P(p["upsert"], p["remove"])
+        if t in ("files.assign", "files.trash"):
+            gid = s.trash_group_id() if t == "files.trash" else m.get("group_id")
+            return P({"files": s.assign_files(m["file_ids"], gid)})
+        if t == "tag.create":
+            return P({"tags": [s.create_tag(m["name"])]})
+        if t == "tag.update":
+            return P({"tags": [s.update_tag(m["id"], m["name"])]})
+        if t == "tag.delete":
+            tid = m["id"]
+            gids = [r[0] for r in self.conn.execute("SELECT group_id FROM group_tags WHERE tag_id=?", (tid,))]
+            fids = [r[0] for r in self.conn.execute("SELECT file_id FROM file_tags WHERE tag_id=?", (tid,))]
+            s.delete_tag(tid)
+            return P({"groups": self._groups_by_ids(gids), "files": s._file_dicts(fids)}, {"tags": [tid]})
+        if t in ("tag.attach", "tag.detach"):
+            ids = list(m["ids"])
+            (s.attach_tag if t == "tag.attach" else s.detach_tag)(m["tag_id"], m["target"], ids)
+            if m["target"] == "group":
+                return P({"groups": self._groups_by_ids(ids)})
+            return P({"files": s._file_dicts(ids)})
+        if t == "link.create":
+            return P({"links": [s.create_link(m["target_group_id"], m["container_group_id"])]})
+        if t == "link.move":
+            return P({"links": [s.move_link(m["id"], m["container_group_id"])]})
+        if t == "link.delete":
+            s.delete_link(m["id"])
+            return P(remove={"links": [m["id"]]})
+        if t == "settings.set":
+            fields = {k: v for k, v in m.items() if k not in ("type", "req")}
+            cur = s.get_settings()
+            srcs = fields.get("sources", cur["sources"])
+            dest = fields.get("destination", cur["destination"])
+            if dest and isinstance(srcs, list) and any(
+                isinstance(x, str) and _inside(x, dest) for x in srcs
+            ):
+                raise ValidationError(SRC_IN_DEST)
+            new = s.set_settings(**fields)
+            if "sources" in fields or "destination" in fields:
+                self.request_scan()
+            return P(settings=new)
+        raise KeyError(t)
+
+    # ---------- обработка сообщения ----------
+
+    async def handle(self, ws: WebSocket, m: dict) -> None:
+        t = m.get("type")
+        req = m.get("req")
+
+        async def ack():
+            await self.send(ws, {"type": "ack", "req": req})
+
+        async def err(text: str):
+            await self.send(ws, {"type": "error", "req": req, "message": text})
+
+        try:
+            if t in ("scan.now",):
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                self.request_scan()
+                return await ack()
+            if t in ("shell.open", "shell.reveal", "shell.properties"):
+                path = self._file_path(m["file_id"])
+                fn = {"shell.open": self.shell.open_file, "shell.reveal": self.shell.reveal,
+                      "shell.properties": self.shell.properties}[t]
+                try:
+                    await asyncio.to_thread(fn, path)
+                except Exception as e:  # noqa: BLE001
+                    return await err(f"Не удалось выполнить действие: {e}")
+                return await ack()
+            if t == "shell.pick_folder":
+                try:
+                    path = await asyncio.to_thread(self.shell.pick_folder, m.get("initial"))
+                except Exception as e:  # noqa: BLE001
+                    return await err(f"Не удалось открыть выбор папки: {e}")
+                return await self.send(ws, {"type": "picked", "req": req, "path": path})
+            if t == "apply.preview":
+                snap = self.state.snapshot()
+                plan = await asyncio.to_thread(build_plan, snap, os.path.exists, to_unc)
+                await ack()
+                return await self.send(ws, {"type": "apply_preview", "summary": plan.summary})
+            if t == "apply.run":
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                self.applying = True  # закрываем окно гонки до построения плана
+                try:
+                    snap = self.state.snapshot()
+                    plan = await asyncio.to_thread(build_plan, snap, os.path.exists, to_unc)
+                except BaseException:
+                    self.applying = False
+                    raise
+                await ack()
+                return await self._apply(lambda conn: applier.start_run(conn, plan))
+            if t == "apply.resume":
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                pend = applier.pending_run(self.conn)
+                if pend is None or pend[0] != m.get("run_id"):
+                    return await err("Незавершённое применение не найдено")
+                self.applying = True
+                await ack()
+                return await self._apply(lambda conn: pend[0])
+
+            if self.applying:
+                return await err(BUSY_APPLY)
+            patch = self.mutate(t, m)
+            await ack()
+            await self.broadcast(patch)
+        except ValidationError as e:
+            await err(e.message)
+        except ValueError as e:  # build_plan: нет назначения
+            await err(str(e))
+        except KeyError as e:
+            if e.args and e.args[0] == t:
+                await err(f"Неизвестный тип сообщения: {t}")
+            else:
+                await err(f"Не хватает поля: {e.args[0] if e.args else ''}")
+        except sqlite3.IntegrityError:
+            await err(NOT_FOUND)
+        except (TypeError, AttributeError):
+            await err("Некорректное сообщение")
+        except Exception as e:  # noqa: BLE001
+            log.exception("Ошибка обработки %s", t)
+            await err(f"Внутренняя ошибка: {e}")
+
+
+def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bool = True) -> FastAPI:
+    hub = Hub(db_path, shell)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        hub.loop = asyncio.get_running_loop()
+        hub.scan_event = asyncio.Event()
+        task = asyncio.create_task(hub.scan_loop()) if start_scanner else None
+        try:
+            yield
+        finally:
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(lifespan=lifespan)
+    app.state.hub = hub
+
+    @app.get("/health")
+    def health():
+        return PlainTextResponse("sorter")
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket):
+        await ws.accept()
+        hub.clients.add(ws)
+        try:
+            await hub.send(ws, hub.snapshot_msg())
+            pend = applier.pending_run(hub.conn)
+            if pend:
+                await hub.send(ws, {"type": "resume_available", "run_id": pend[0], "remaining": pend[1]})
+            while True:
+                msg = await ws.receive_json()
+                if not isinstance(msg, dict):
+                    continue
+                await hub.handle(ws, msg)
+        except WebSocketDisconnect:
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("WebSocket закрыт из-за ошибки")
+        finally:
+            hub.clients.discard(ws)
+
+    if os.path.isdir(web_dir):
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
+    return app
