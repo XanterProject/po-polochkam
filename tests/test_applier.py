@@ -199,7 +199,7 @@ def test_resume_after_crash(conn, tmp_path):
     fs1 = SpyFs(on_move=crash)
     with pytest.raises(KeyboardInterrupt):
         applier.execute(conn, run_id, fs1, log_dir=str(tmp_path / "logs"))
-    assert len(fs1.moves) == 0 or fs1.moves == [(paths[0], str(dst / "a.txt"))]
+    assert fs1.moves == [(paths[0], str(dst / "a.txt"))]
     assert applier.pending_run(conn) == (run_id, 2)
 
     fs2 = SpyFs()
@@ -255,3 +255,62 @@ def test_progress_callback_and_default_log_dir(conn, tmp_path):
     applier.execute(conn, run_id, RealFs(), on_progress=lambda d, t: calls.append((d, t)))
     assert calls == [(1, 1)]
     assert (tmp_path / "logs" / f"apply-{run_id}.log").exists()  # рядом с test.db
+
+
+def test_stale_files_row_at_dst_does_not_fail_move(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    target = str(dst / "a.txt")
+    stale = conn.execute("INSERT INTO files(path, source_root, rel_path, name) VALUES (?,?,?,?)",
+                         (target, str(dst), "a.txt", "a.txt")).lastrowid
+    conn.commit()
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", p, target, fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.done == 1
+    assert os.path.exists(target)
+    assert tuple(row(conn, fid)) == (target, "a.txt")
+    assert conn.execute("SELECT 1 FROM files WHERE id=?", (stale,)).fetchone() is None
+    assert ops_status(conn, run_id) == ["done"]
+
+
+def test_other_db_error_after_move_is_done_with_note(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    target = str(dst / "a.txt")
+    conn.execute("CREATE TRIGGER boom BEFORE UPDATE OF path ON files "
+                 "BEGIN SELECT RAISE(ABORT, 'db broken'); END")
+    conn.commit()
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", p, target, fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.done == 1
+    assert os.path.exists(target)
+    err = conn.execute("SELECT error FROM apply_ops WHERE run_id=?", (run_id,)).fetchone()[0]
+    assert err.startswith("перемещён, БД не обновлена")
+    log = (tmp_path / "logs" / f"apply-{run_id}.log").read_text(encoding="utf-8")
+    assert "перемещён, БД не обновлена" in log
+
+
+def test_resume_started_shortcut_not_overwritten_or_duplicated(conn, tmp_path):
+    dst = tmp_path / "dst"
+    lnk = str(dst / "H" / "G.lnk")
+    mk(lnk, "mine-from-before-crash")
+    run_id = applier.start_run(conn, Plan(ops=[Op("shortcut", str(dst / "G"), lnk)]))
+    conn.execute("UPDATE apply_ops SET status='started' WHERE run_id=?", (run_id,))
+    conn.commit()
+    fs = SpyFs()
+    res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert fs.shortcuts == [] and res.done == 1 and res.failed == []
+    assert (dst / "H" / "G.lnk").read_text() == "mine-from-before-crash"
+
+
+def test_fresh_shortcut_over_existing_gets_suffix(conn, tmp_path):
+    dst = tmp_path / "dst"
+    lnk = str(dst / "H" / "G.lnk")
+    mk(lnk, "foreign")
+    run_id = applier.start_run(conn, Plan(ops=[Op("shortcut", str(dst / "G"), lnk)]))
+    fs = SpyFs()
+    applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert (dst / "H" / "G.lnk").read_text() == "foreign"
+    assert fs.shortcuts == [(str(dst / "H" / "G (2).lnk"), str(dst / "G"))]

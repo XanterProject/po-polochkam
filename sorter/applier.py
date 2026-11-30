@@ -146,10 +146,13 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                     conn.execute("UPDATE files SET path=?, name=? WHERE id=?", files_update)
                 conn.commit()
 
+            moved = False  # после успешного fs.move статус failed больше не пишем
+            note = None
+            outcome = "OK"
             try:
                 if kind == "move":
                     if was_started and not fs.exists(src) and fs.exists(dst):
-                        pass  # переименование успело, журнал — нет
+                        moved = True  # переименование успело, журнал — нет
                     elif not fs.exists(src):
                         raise FileNotFoundError("файл исчез")
                     else:
@@ -159,20 +162,37 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                                      "WHERE run_id=? AND seq=?", (dst, run_id, seq))
                         conn.commit()
                         fs.move(src, dst)
-                    finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
+                        moved = True
+                    try:
+                        # строка с путём dst устарела: наш файл теперь там
+                        conn.execute("DELETE FROM files WHERE path=? AND id IS NOT ?",
+                                     (dst, op["file_id"]))
+                        finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
+                    except Exception as e:  # noqa: BLE001
+                        conn.rollback()
+                        note = f"перемещён, БД не обновлена: {e}"
+                        finish("done", error=note)
+                        outcome = f"OK ({note})"
                 elif kind == "shortcut":
-                    if fs.exists(dst) and not was_started:
-                        dst = unique_path(dst, fs.exists)
-                    conn.execute("UPDATE apply_ops SET status='started', dst=? "
-                                 "WHERE run_id=? AND seq=?", (dst, run_id, seq))
-                    conn.commit()
-                    fs.create_shortcut(dst, src)
+                    if was_started and fs.exists(dst):
+                        pass  # создан до сбоя
+                    else:
+                        if fs.exists(dst):
+                            dst = unique_path(dst, fs.exists)
+                        conn.execute("UPDATE apply_ops SET status='started', dst=? "
+                                     "WHERE run_id=? AND seq=?", (dst, run_id, seq))
+                        conn.commit()
+                        fs.create_shortcut(dst, src)
                     finish("done")
                 elif kind == "rmdir":
-                    finish("done" if fs.rmdir(dst) else "skipped")
+                    if fs.rmdir(dst):
+                        finish("done")
+                    else:
+                        finish("skipped")
+                        outcome = "SKIPPED"
                 else:
                     raise ValueError(f"неизвестная операция: {kind}")
-                log(src, dst, "OK")
+                log(src, dst, outcome)
             except Exception as e:  # noqa: BLE001 — по контракту любая ошибка = failed
                 msg = str(e) or type(e).__name__
                 conn.rollback()
