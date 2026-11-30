@@ -61,11 +61,6 @@ def _in_place(current: str, desired: str) -> bool:
     return m is not None and int(m.group(1)) >= 2
 
 
-def _is_under(path: str, root: str) -> bool:
-    p, r = _norm(path), _norm(root)
-    return p != r and p.startswith(r.rstrip("\\") + "\\")
-
-
 def _link_exists(desired: str, target: str, exists, read_link) -> bool:
     """Есть ли на диске `desired` (или вариант ` (N)`), указывающий на тот же target."""
     base, ext = ntpath.splitext(desired)
@@ -152,21 +147,33 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         shortcuts.append(Op("shortcut", target, dst))
 
     # rmdir: исходные папки уходящих файлов и их предки до корня источника (не включая)
-    target_dirs = [_norm(ntpath.dirname(m.dst)) for m in moves]
+    # папка «занята», если она сама или её потомок — каталог назначения какого-то
+    # перемещения; множество всех предков целевых папок даёт проверку за O(1)
+    busy: set[str] = set()
+    for m in moves:
+        t = _norm(ntpath.dirname(m.dst))
+        while t not in busy:
+            busy.add(t)
+            parent = ntpath.dirname(t)
+            if parent == t:
+                break
+            t = parent
     by_id = {f["id"]: f for f in snap["files"]}
     cand: dict[str, tuple[str, int]] = {}
+    root_keys: dict[str, str] = {}
     for m in moves:
         root = by_id[m.file_id]["source_root"]
+        rk = root_keys.get(root)
+        if rk is None:
+            rk = root_keys[root] = _norm(root).rstrip("\\") + "\\"
         d = ntpath.dirname(m.src)
-        while _is_under(d, root):
-            cand.setdefault(_norm(d), (d, len(_norm(d).split("\\"))))
-            d = ntpath.dirname(d)
-
-    def blocked(nd: str) -> bool:
-        return any(t == nd or t.startswith(nd + "\\") for t in target_dirs)
+        nd = _norm(d)
+        while nd.startswith(rk) and nd not in cand:  # предки уже добавленной папки уже есть
+            cand[nd] = (d, nd.count("\\") + 1)
+            d, nd = ntpath.dirname(d), ntpath.dirname(nd)
 
     rmdirs = [Op("rmdir", None, d) for nd, (d, _) in
-              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0])) if not blocked(nd)]
+              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0])) if nd not in busy]
 
     return Plan(
         ops=moves + shortcuts + rmdirs,

@@ -261,3 +261,22 @@ def test_summary_skips_links_with_trash_or_missing_group():
     plan = build_plan(snap, nothing)
     assert plan.ops == []
     assert plan.summary["links"] == 0
+
+
+def test_build_plan_30k_moves_is_fast():
+    import time
+
+    groups = [mk_group(i, f"G{i}") for i in range(1, 201)] + [mk_group(999, "!УДАЛЕНИЕ!", kind="trash")]
+    root = "\\\\srv\\share\\src"
+    files = []
+    for i in range(30000):  # 3000 папок × 7 подпапок; треть файлов — в «Не распределённое»
+        d = f"d{i % 3000}\\s{i % 7}"
+        files.append({"id": i + 1, "path": f"{root}\\{d}\\f{i}.pdf", "source_root": root,
+                      "rel_path": f"{d}\\f{i}.pdf", "name": f"f{i}.pdf",
+                      "group_id": (i % 200) + 1 if i % 3 else None})
+    snap = mk_snap(files=files, groups=groups, destination="\\\\srv\\share\\dest")
+    t = time.perf_counter()
+    plan = build_plan(snap, nothing)
+    elapsed = time.perf_counter() - t
+    assert plan.summary["moves"] == 30000 and plan.summary["rmdirs"] == 24000
+    assert elapsed < 2.0, elapsed
