@@ -2,6 +2,7 @@
 
 Все функции бросают исключение при ошибке; молча ничего не глотается.
 """
+import contextlib
 import os
 import subprocess
 import threading
@@ -42,6 +43,18 @@ def properties(path: str) -> None:
     )
 
 
+@contextlib.contextmanager
+def _com():
+    """COM нужно инициализировать в каждом потоке (применение идёт в рабочем потоке)."""
+    import pythoncom
+
+    pythoncom.CoInitialize()
+    try:
+        yield
+    finally:
+        pythoncom.CoUninitialize()
+
+
 def create_shortcut(lnk: str, target: str) -> None:
     import win32com.client
 
@@ -49,10 +62,11 @@ def create_shortcut(lnk: str, target: str) -> None:
     if os.path.exists(lnk):
         raise FileExistsError(lnk)
     os.makedirs(os.path.dirname(lnk), exist_ok=True)
-    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
-    sc.TargetPath = target
-    sc.WorkingDirectory = target
-    sc.Save()
+    with _com():
+        sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+        sc.TargetPath = target
+        sc.WorkingDirectory = target
+        sc.Save()
     if not os.path.exists(lnk):
         raise OSError(f"ярлык не создан: {lnk}")
 
@@ -61,7 +75,8 @@ def read_shortcut(lnk: str) -> str:
     import win32com.client
 
     lnk = _require_exists(lnk)
-    return win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk).TargetPath
+    with _com():
+        return win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk).TargetPath
 
 
 def pick_folder(initial: str | None = None) -> str | None:

@@ -8,6 +8,7 @@ import { createDnd } from "./dnd.js";
 import { attachContextMenus } from "./menu.js";
 import { createTagsBar, attachChipDetach } from "./tagsbar.js";
 import { createQuiz } from "./quiz.js";
+import { createApply } from "./apply.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -32,12 +33,6 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
   const b = document.getElementById("theme-toggle");
   if (b) b.textContent = theme === "light" ? "Тёмная тема" : "Светлая тема";
-}
-
-function renderScan(scan) {
-  const el = document.getElementById("scan-indicator");
-  el.textContent = scan.running ? `Сканирование… ${scan.scanned}` : "";
-  el.classList.toggle("active", !!scan.running);
 }
 
 const store = createStore();
@@ -69,7 +64,13 @@ createTagsBar({ el: document.getElementById("tagsbar"), store, conn, overlayRoot
 attachChipDetach({ canvasEl: document.getElementById("canvas"), conn, overlayRoot: document.getElementById("overlay-root") });
 const quiz = createQuiz({ store, conn, canvas, assignFiles: dnd.assignFiles });
 document.getElementById("quiz-btn").addEventListener("click", () => quiz.open());
-window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz };
+const apply = createApply({
+  store, conn,
+  toolbarEl: document.getElementById("toolbar"),
+  scanEl: document.getElementById("scan-indicator"),
+  overlayRoot: document.getElementById("overlay-root"),
+});
+window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {
@@ -79,9 +80,6 @@ conn.on("snapshot", (m) => {
 });
 conn.on("patch", (m) => store.applyPatch(m));
 conn.on("scan_progress", (m) => store.setScan({ running: m.running, scanned: m.scanned }));
-conn.on("error", (m) => {
-  if (m.req === undefined) console.warn("Ошибка сервера:", m.message);
-});
 conn.on("close", () => {
   showFatal(everConnected ? "Соединение потеряно, переподключаюсь…" : "Не удалось подключиться к серверу");
 });
@@ -89,7 +87,6 @@ conn.on("fatal", (m) => showFatal("Ошибка: " + m.message));
 
 store.subscribe(() => {
   applyTheme(store.settings().theme);
-  renderScan(store.scan());
   // файлы, исчезнувшие из store (скан), снимаются с выделения
   if (selection.size() && selection.ids().some((id) => !store.file(id))) selection.set(selection.ids().filter((id) => store.file(id)));
   if (selection.anchor() !== null && !store.file(selection.anchor())) selection.setAnchor(null);

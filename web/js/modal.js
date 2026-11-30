@@ -48,6 +48,11 @@ function onKey(e) {
   }
 }
 
+// Для окон с произвольным содержимым (отчёт о применении).
+export function openCustom(build, cancelValue) {
+  return openModal(build, cancelValue);
+}
+
 // build(dialog, finish) -> {ok, focus}: наполняет окно; ok() вызывается по Enter.
 function openModal(build, cancelValue) {
   return new Promise((resolve) => {
