@@ -1,0 +1,64 @@
+import { test, assertEq } from "./harness.js";
+import { createStore } from "../store.js";
+
+const file = (id, name, group_id = null, extra = {}) => ({
+  id, path: "C:\s\\" + name, source_root: "C:\s", rel_path: name, name, ext: "", size: 1,
+  mtime_ns: 1, group_id, tags: [], ...extra,
+});
+const group = (id, name, parent_id = null, extra = {}) => ({
+  id, parent_id, name, kind: "user", x: 0, y: 0, color: null, collapsed: null, tags: [], ...extra,
+});
+const snap = (o = {}) => ({
+  settings: { theme: "dark" }, groups: [], files: [], tags: [], links: [],
+  scan: { running: false, scanned: 0 }, ...o,
+});
+
+test("unsorted sorted ru numeric", () => {
+  const s = createStore();
+  s.applySnapshot(snap({ files: [file(1, "файл10"), file(2, "файл2"), file(3, "Альфа"), file(4, "x", 9)] }));
+  assertEq(s.unsorted().map((f) => f.name), ["Альфа", "файл2", "файл10"]);
+});
+
+test("patch upsert and remove", () => {
+  const s = createStore();
+  s.applySnapshot(snap({ files: [file(1, "a"), file(2, "b")], groups: [group(1, "G")] }));
+  let calls = 0;
+  s.subscribe(() => calls++);
+  s.applyPatch({ upsert: { files: [file(1, "a", 1), file(3, "c")] }, remove: { files: [2] } });
+  assertEq(s.file(1).group_id, 1);
+  assertEq(s.file(2), undefined);
+  assertEq(s.file(3).name, "c");
+  assertEq(s.groupFiles(1).map((f) => f.id), [1]);
+  assertEq(s.unsorted().map((f) => f.id), [3]);
+  s.applyPatch({ upsert: {}, remove: { groups: [1] }, settings: { theme: "light" } });
+  assertEq(s.group(1), undefined);
+  assertEq(s.settings().theme, "light");
+  assertEq(calls, 2);
+});
+
+test("auto collapse over 50", () => {
+  const s = createStore();
+  const mk = (n) => Array.from({ length: n }, (_, i) => file(i + 1, "f" + i, 1));
+  s.applySnapshot(snap({ groups: [group(1, "G")], files: mk(51) }));
+  assertEq(s.isCollapsed(1), true);
+  s.applySnapshot(snap({ groups: [group(1, "G")], files: mk(50) }));
+  assertEq(s.isCollapsed(1), false);
+  s.applySnapshot(snap({ groups: [group(1, "G", null, { collapsed: false })], files: mk(51) }));
+  assertEq(s.isCollapsed(1), false);
+  s.applySnapshot(snap({ groups: [group(1, "G", null, { collapsed: true })], files: mk(1) }));
+  assertEq(s.isCollapsed(1), true);
+});
+
+test("tagUsage counts groups", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    tags: [{ id: 1, name: "t" }, { id: 2, name: "u" }],
+    groups: [group(1, "B", null, { tags: [1] }), group(2, "A", null, { tags: [1, 2] }), group(3, "C", 1)],
+    files: [file(1, "x", 1, { tags: [1] })],
+  }));
+  assertEq(s.tagUsage(1), 2);
+  assertEq(s.tagUsage(2), 1);
+  assertEq(s.groupTags(2).map((t) => t.name), ["t", "u"]);
+  assertEq(s.childGroups(null).map((g) => g.name), ["A", "B"]);
+  assertEq(s.childGroups(1).map((g) => g.name), ["C"]);
+});

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Тесты</title>
+</head>
+<body>
+<pre id="results">running…</pre>
+<script type="module">
+  import { runAll } from "./js/tests/harness.js";
+  const files = ["store.test.js"];
+  try {
+    for (const f of files) await import("./js/tests/" + f);
+    await runAll();
+  } catch (e) {
+    document.getElementById("results").textContent = "FAIL (load error)\n" + (e && e.message ? e.message : e);
+  }
+</script>
+</body>
+</html>
