@@ -65,3 +65,11 @@ test("visibleBoxes culls outside", () => {
   assertEq(keys.filter((k) => k.startsWith("file:")).length, 3); // только первая строка
   assertEq(visibleBoxes(roots, { x: -900, y: -900, w: 100, h: 100 }).length, 0);
 });
+
+test("visibleBoxes maxDepth 0 returns roots only", () => {
+  const s = mkStore({ groups: [group(1, "A"), group(2, "S", 1)], files: [file(1, "a", 1), file(2, "b", 2)] });
+  const roots = [layoutGroup(1, s)];
+  const all = visibleBoxes(roots, { x: 0, y: 0, w: 2000, h: 2000 });
+  assertEq(all.length, 4);
+  assertEq(visibleBoxes(roots, { x: 0, y: 0, w: 2000, h: 2000 }, 0).map((b) => b.kind + ":" + b.id), ["group:1"]);
+});

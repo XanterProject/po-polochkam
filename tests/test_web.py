@@ -117,6 +117,7 @@ class Cdp:
 
 @pytest.fixture
 def cdp_page(tmp_path):
+    pytest.importorskip("websockets", minversion="11")
     port = _free_port()
     profile = tmp_path / "edge-cdp"
     proc = subprocess.Popen(
@@ -177,15 +178,20 @@ MEASURE_JS = """(async () => {
 })()"""
 
 
-def test_canvas_culling_on_demo_data(demo_url, cdp_page):
-    """30 000 файлов, 200 групп: в DOM < 2000 карточек, LOD без карточек, ошибок консоли нет."""
-    cdp_page.call("Page.navigate", url=demo_url + "/")
+def _wait_canvas(cdp, url, expr):
+    cdp.call("Page.navigate", url=url)
     res = None
     for _ in range(150):
-        res = cdp_page.eval(MEASURE_JS)
+        res = cdp.eval(expr)
         if res:
             break
         time.sleep(0.2)
+    return res
+
+
+def test_canvas_culling_on_demo_data(demo_url, cdp_page):
+    """30 000 файлов, 200 групп: в DOM < 2000 карточек, LOD без карточек, ошибок консоли нет."""
+    res = _wait_canvas(cdp_page, demo_url + "/", MEASURE_JS)
     print("canvas perf:", res, "console errors:", cdp_page.errors)
     assert res, "полотно не отрисовалось"
     assert res["files"] == 30000
@@ -195,4 +201,37 @@ def test_canvas_culling_on_demo_data(demo_url, cdp_page):
     assert res["groups"] > 0
     assert res["zoom_after"] < 0.35 and res["cards_zoomed_out"] == 0  # LOD: только рамки групп
     assert not res["fatal"]
+    assert not cdp_page.errors
+
+
+DBLCLICK_SETUP_JS = """(async () => {
+  const app = window.__app;
+  if (!app || !app.store.files().length || !document.querySelector('.world .group')) return null;
+  window.__prompts = 0;
+  window.prompt = () => { window.__prompts++; return null; };
+  app.camera.set({ x: -100, y: -100, zoom: 1 });
+  await new Promise((r) => requestAnimationFrame(() => r()));
+  const r = document.getElementById('canvas').getBoundingClientRect();
+  const g = app.store.childGroups(null).find((x) => !app.store.isCollapsed(x.id));
+  const b = app.canvas.boxOf(g.id);
+  const s = app.camera.worldToScreen({ x: b.x + 50, y: b.y + 50 }); // тело группы, не шапка
+  return { group: [r.left + s.x, r.top + s.y], empty: [r.left + 20, r.top + 20] };
+})()"""
+
+
+def _real_dblclick(cdp, x, y):
+    cdp.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+    for n in (1, 2):
+        cdp.call("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button="left", clickCount=n)
+        cdp.call("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button="left", clickCount=n)
+
+
+def test_dblclick_new_group_only_on_empty_space(demo_url, cdp_page):
+    """Настоящие события мыши (с захватом указателя): над группой — без prompt, на пустом месте — prompt."""
+    pts = _wait_canvas(cdp_page, demo_url + "/", DBLCLICK_SETUP_JS)
+    assert pts, "полотно не отрисовалось"
+    _real_dblclick(cdp_page, *pts["group"])
+    assert cdp_page.eval("window.__prompts") == 0
+    _real_dblclick(cdp_page, *pts["empty"])
+    assert cdp_page.eval("window.__prompts") == 1
     assert not cdp_page.errors

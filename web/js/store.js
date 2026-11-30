@@ -10,12 +10,17 @@ export function createStore() {
   const subs = new Set();
   // кэш индексов сбрасывается при любом изменении
   let cache = null;
+  let version = 0; // растёт при изменении сущностей (не настроек и не прогресса скана)
+  let loaded = false; // получен хотя бы один snapshot
 
   const notify = () => {
     for (const fn of [...subs]) fn();
   };
-  const changed = () => {
-    cache = null;
+  const changed = (dataChanged = true) => {
+    if (dataChanged) {
+      cache = null;
+      version++;
+    }
     notify();
   };
   const idx = () => {
@@ -43,7 +48,7 @@ export function createStore() {
     for (const arr of filesByGroup.values()) arr.sort(byName);
     for (const arr of childrenByParent.values()) arr.sort(byName);
     for (const arr of linksByContainer.values()) arr.sort((a, b) => collator.compare(targetName(a), targetName(b)));
-    return (cache = { filesByGroup, childrenByParent, usage, linksByContainer });
+    return (cache = { filesByGroup, childrenByParent, usage, linksByContainer, totals: new Map() });
   };
   const fill = (m, arr) => {
     m.clear();
@@ -55,15 +60,23 @@ export function createStore() {
       settings = { ...(s.settings || {}) };
       scan = { ...(s.scan || { running: false, scanned: 0 }) };
       for (const k of Object.keys(maps)) fill(maps[k], s[k]);
+      loaded = true;
       changed();
     },
     applyPatch(p) {
+      let data = false;
       for (const k of Object.keys(maps)) {
-        for (const x of (p.upsert && p.upsert[k]) || []) maps[k].set(x.id, x);
-        for (const id of (p.remove && p.remove[k]) || []) maps[k].delete(id);
+        for (const x of (p.upsert && p.upsert[k]) || []) {
+          maps[k].set(x.id, x);
+          data = true;
+        }
+        for (const id of (p.remove && p.remove[k]) || []) {
+          maps[k].delete(id);
+          data = true;
+        }
       }
       if (p.settings) settings = { ...settings, ...p.settings };
-      changed();
+      changed(data);
     },
     setScan(s) {
       scan = { ...scan, ...s };
@@ -74,6 +87,8 @@ export function createStore() {
       return () => subs.delete(fn);
     },
     settings: () => settings,
+    version: () => version,
+    loaded: () => loaded,
     scan: () => scan,
     file: (id) => maps.files.get(id),
     group: (id) => maps.groups.get(id),
@@ -86,6 +101,20 @@ export function createStore() {
     childGroups: (id) => idx().childrenByParent.get(id ?? null) || [],
     groupFiles: (id) => idx().filesByGroup.get(id) || [],
     groupLinks: (id) => idx().linksByContainer.get(id) || [],
+    // файлы группы вместе со всеми подгруппами (кэшируется вместе с индексом)
+    groupFileCount(id) {
+      const c = idx();
+      const count = (gid, seen) => {
+        if (c.totals.has(gid)) return c.totals.get(gid);
+        if (seen.has(gid)) return 0; // защита от цикла
+        seen.add(gid);
+        let n = (c.filesByGroup.get(gid) || []).length;
+        for (const g of c.childrenByParent.get(gid) || []) n += count(g.id, seen);
+        c.totals.set(gid, n);
+        return n;
+      };
+      return count(id, new Set());
+    },
     groupTags(id) {
       const g = maps.groups.get(id);
       return ((g && g.tags) || []).map((t) => maps.tags.get(t)).filter(Boolean).sort(byName);

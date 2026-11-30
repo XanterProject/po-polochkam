@@ -46,11 +46,12 @@ export function layoutGroup(groupId, store, origin) {
 const hit = (b, r) => b.x < r.x + r.w && b.x + b.w > r.x && b.y < r.y + r.h && b.y + b.h > r.y;
 
 // Только прямоугольники, пересекающие область; дети групп вне области не обходятся.
-export function visibleBoxes(rootBoxes, rect, out = []) {
+// maxDepth=0 — только корни (LOD), их дети не обходятся вовсе.
+export function visibleBoxes(rootBoxes, rect, maxDepth = Infinity, out = []) {
   for (const b of rootBoxes) {
     if (!b || !hit(b, rect)) continue;
     out.push(b);
-    if (b.children.length) visibleBoxes(b.children, rect, out);
+    if (maxDepth > 0 && b.children.length) visibleBoxes(b.children, rect, maxDepth - 1, out);
   }
   return out;
 }

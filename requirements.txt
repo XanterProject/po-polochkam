@@ -3,3 +3,4 @@ uvicorn[standard]
 pywin32
 pytest
 httpx
+websockets>=11

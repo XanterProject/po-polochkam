@@ -1,7 +1,8 @@
 // Полотно: отрисовка только видимого (пул DOM-узлов), LOD, панорама, зум, группы.
 import { layoutGroup, visibleBoxes } from "./layout.js";
 
-const LOD_ZOOM = 0.35;
+export const LOD_ZOOM = 0.35;
+const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
 const DRAG_THRESHOLD = 3;
 const CAMERA_SAVE_MS = 1000;
 const MARGIN = 200; // запас вокруг экрана в экранных пикселях
@@ -85,6 +86,7 @@ export function createCanvas(el, store, camera, conn) {
     const n = pool[kind].pop() || makeNode(kind);
     n.classList.add("fresh"); // без анимации высоты при первом показе
     n._sig = "";
+    n._box = null;
     return n;
   }
   function release(key, n) {
@@ -97,7 +99,7 @@ export function createCanvas(el, store, camera, conn) {
     const g = store.group(b.id);
     if (!g) return;
     const collapsed = store.isCollapsed(g.id);
-    const count = store.groupFiles(g.id).length;
+    const count = store.groupFileCount(g.id); // вместе с подгруппами
     const sig = [g.name, g.color, g.kind, collapsed, count, b.depth, lod].join("|");
     if (n._sig === sig) return;
     n._sig = sig;
@@ -164,8 +166,8 @@ export function createCanvas(el, store, camera, conn) {
     world.style.transform = `translate(${-x * zoom}px, ${-y * zoom}px) scale(${zoom})`;
     world.style.setProperty("--z", String(zoom));
     const lod = zoom < LOD_ZOOM;
-    let vis = visibleBoxes(ensureLayout(), viewportRect());
-    if (lod) vis = vis.filter((b) => b.kind === "group" && b.depth === 0); // LOD: только рамки верхнего уровня
+    // LOD: только рамки верхнего уровня, вглубь не обходим
+    const vis = visibleBoxes(ensureLayout(), viewportRect(), lod ? 0 : Infinity);
     const seen = new Set();
     for (const b of vis) {
       const key = keyOf(b.kind, b.id);
@@ -176,11 +178,15 @@ export function createCanvas(el, store, camera, conn) {
         active.set(key, n);
         world.appendChild(n);
       } else n.classList.remove("fresh");
-      const st = n.style;
-      st.left = b.x + "px";
-      st.top = b.y + "px";
-      st.width = b.w + "px";
-      st.height = b.h + "px";
+      const old = n._box;
+      if (old !== b) {
+        const st = n.style;
+        if (!old || old.x !== b.x) st.left = b.x + "px";
+        if (!old || old.y !== b.y) st.top = b.y + "px";
+        if (!old || old.w !== b.w) st.width = b.w + "px";
+        if (!old || old.h !== b.h) st.height = b.h + "px";
+        n._box = b;
+      }
       if (b.kind === "group") fillGroup(n, b, lod);
       else if (b.kind === "file") fillFile(n, b);
       else fillLink(n, b);
@@ -201,13 +207,19 @@ export function createCanvas(el, store, camera, conn) {
     }, CAMERA_SAVE_MS);
   });
 
+  let seenVersion = -1;
   store.subscribe(() => {
-    if (!cameraLoaded && store.settings().camera) {
-      cameraLoaded = true;
-      applyingRemote = true;
-      camera.set(store.settings().camera);
-      applyingRemote = false;
+    if (!cameraLoaded && store.loaded()) {
+      cameraLoaded = true; // только первый snapshot; дальнейшие эхо настроек камеру не трогают
+      const c = store.settings().camera;
+      if (c) {
+        applyingRemote = true;
+        camera.set(c);
+        applyingRemote = false;
+      }
     }
+    if (store.version() === seenVersion) return; // прогресс скана, тема, эхо камеры
+    seenVersion = store.version();
     for (const [id, o] of overrides) {
       const g = store.group(id);
       if (!g || o.done && g.x === o.x && g.y === o.y) overrides.delete(id);
@@ -223,21 +235,22 @@ export function createCanvas(el, store, camera, conn) {
     const r = el.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
+  // В LOD видны только корни — глубже не ищем.
   function deepestAt(screenPt, kind) {
     const p = camera.screenToWorld(screenPt);
+    const maxDepth = camera.get().zoom < LOD_ZOOM ? 0 : Infinity;
     const inside = (b) => p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h;
     let found = null;
-    const walk = (bs) => {
+    const walk = (bs, depth) => {
       for (let i = bs.length - 1; i >= 0; i--) {
         const b = bs[i];
         if (!inside(b)) continue;
         if (b.kind === kind) found = b.id;
-        if (b.kind === "group") walk(b.children);
-        return true;
+        if (b.kind === "group" && depth < maxDepth) walk(b.children, depth + 1);
+        return;
       }
-      return false;
     };
-    walk(ensureLayout());
+    walk(ensureLayout(), 0);
     return found;
   }
   const isHeaderHit = (target) => target.closest && target.closest(".group-header");
@@ -246,16 +259,21 @@ export function createCanvas(el, store, camera, conn) {
   // ---------- жесты ----------
   let gesture = null;
 
+  // Оптимистично: сразу в store, на ошибке — откат.
+  function setCollapsed(groups, value) {
+    if (!groups.length) return;
+    store.applyPatch({ upsert: { groups: groups.map((g) => ({ ...g, collapsed: value })) } });
+    for (const g of groups) {
+      conn.send("group.update", { id: g.id, collapsed: value }).catch((e) => {
+        console.warn(e.message);
+        const cur = store.group(g.id);
+        if (cur) store.applyPatch({ upsert: { groups: [{ ...cur, collapsed: g.collapsed }] } });
+      });
+    }
+  }
   function toggleCollapse(id) {
     const g = store.group(id);
-    if (!g) return;
-    const next = !store.isCollapsed(id);
-    store.applyPatch({ upsert: { groups: [{ ...g, collapsed: next }] } });
-    conn.send("group.update", { id, collapsed: next }).catch((e) => {
-      console.warn(e.message);
-      const cur = store.group(id);
-      if (cur) store.applyPatch({ upsert: { groups: [{ ...cur, collapsed: g.collapsed }] } });
-    });
+    if (g) setCollapsed([g], !store.isCollapsed(id));
   }
 
   el.addEventListener("pointerdown", (e) => {
@@ -340,7 +358,8 @@ export function createCanvas(el, store, camera, conn) {
   }, { passive: false });
 
   el.addEventListener("dblclick", (e) => {
-    if (paused || nodeOf(e.target)) return;
+    // target после setPointerCapture — сам el, поэтому попадание считаем по раскладке
+    if (paused || nodeOf(e.target) || deepestAt(localPt(e), "group") !== null) return;
     const p = camera.screenToWorld(localPt(e));
     const name = window.prompt("Название новой группы:");
     if (!name || !name.trim()) return;
@@ -355,14 +374,25 @@ export function createCanvas(el, store, camera, conn) {
     groupAt: (screenPt) => deepestAt(screenPt, "group"),
     fileAt: (screenPt) => (camera.get().zoom < LOD_ZOOM ? null : deepestAt(screenPt, "file")),
     boxOf: (id, kind = "group") => ensureIndex().get(keyOf(kind, id)) || null,
+    // Свёрнутые предки целевой группы раскрываются (оптимистично, как по клику на шапку).
+    // Зум не ниже FOCUS_MIN_ZOOM; слишком большая группа выравнивается левым верхним углом.
     focusGroup(id) {
+      const up = [];
+      for (let g = store.group(id); g && g.parent_id != null;) {
+        g = store.group(g.parent_id);
+        if (g && store.isCollapsed(g.id)) up.push(g);
+      }
+      setCollapsed(up, false);
       const b = ensureIndex().get(keyOf("group", id));
       if (!b) return;
       const vw = el.clientWidth || 1;
       const vh = el.clientHeight || 1;
-      const fit = Math.min(vw / (b.w + 80), vh / (b.h + 80));
-      const zoom = Math.max(0.05, Math.min(Math.max(camera.get().zoom, 0.6), fit));
-      camera.animateTo({ x: b.x + b.w / 2 - vw / 2 / zoom, y: b.y + b.h / 2 - vh / 2 / zoom, zoom });
+      const M = 40;
+      const fit = Math.min(vw / (b.w + 2 * M), vh / (b.h + 2 * M));
+      const zoom = Math.max(FOCUS_MIN_ZOOM, Math.min(Math.max(camera.get().zoom, 0.6), fit));
+      const x = b.w * zoom + 2 * M > vw ? b.x - M / zoom : b.x + b.w / 2 - vw / 2 / zoom;
+      const y = b.h * zoom + 2 * M > vh ? b.y - M / zoom : b.y + b.h / 2 - vh / 2 / zoom;
+      camera.animateTo({ x, y, zoom });
     },
     pause() {
       paused = true;

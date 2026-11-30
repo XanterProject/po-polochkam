@@ -74,3 +74,27 @@ test("groupLinks sorted by target name", () => {
   assertEq(s.groupLinks(2).map((l) => l.id), [3]);
   assertEq(s.groupLinks(3), []);
 });
+
+test("groupFileCount is recursive", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    groups: [group(1, "G"), group(2, "S", 1), group(3, "SS", 2), group(4, "Other")],
+    files: [file(1, "a", 1), file(2, "b", 2), file(3, "c", 3), file(4, "d", 3), file(5, "e", 4), file(6, "u")],
+  }));
+  assertEq([s.groupFileCount(1), s.groupFileCount(2), s.groupFileCount(3), s.groupFileCount(4)], [4, 3, 2, 1]);
+  s.applyPatch({ upsert: { files: [file(6, "u", 3)] } });
+  assertEq(s.groupFileCount(1), 5);
+});
+
+test("version bumps only on data changes; loaded after snapshot", () => {
+  const s = createStore();
+  assertEq(s.loaded(), false);
+  s.applySnapshot(snap({ groups: [group(1, "G")] }));
+  assertEq(s.loaded(), true);
+  const v = s.version();
+  s.setScan({ running: true, scanned: 5 });
+  s.applyPatch({ settings: { camera: { x: 1, y: 2, zoom: 1 } } });
+  assertEq(s.version(), v);
+  s.applyPatch({ upsert: { groups: [group(1, "H")] } });
+  assertEq(s.version(), v + 1);
+});
