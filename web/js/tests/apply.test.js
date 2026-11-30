@@ -1,5 +1,31 @@
 import { test, assertEq } from "./harness.js";
-import { plural, summaryText, resumeText, clampInterval, formatCount, nothingToApply } from "../apply.js";
+import { plural, summaryText, resumeText, clampInterval, formatCount, nothingToApply, sourceWorkCount, removeSourceText, progressText } from "../apply.js";
+
+test("sourceWorkCount: файлы источника с группой или тегами, ещё лежащие в нём", () => {
+  const files = [
+    { path: "D:\\src\\a.txt", group_id: 3, tags: [] },
+    { path: "d:\\SRC\\sub\\b.txt", group_id: null, tags: [1] },
+    { path: "D:\\src\\c.txt", group_id: null, tags: [] },        // не разложен
+    { path: "D:\\src2\\d.txt", group_id: 3, tags: [] },          // другой источник с похожим именем
+    { path: "D:\\out\\G\\e.txt", group_id: 3, tags: [] },        // уже перенесён в назначение
+  ];
+  assertEq(sourceWorkCount(files, "D:\\src"), 2);
+  assertEq(sourceWorkCount(files, "D:\\src\\"), 2);
+  assertEq(sourceWorkCount(files, "D:\\nope"), 0);
+  assertEq(sourceWorkCount([], "D:\\src"), 0);
+});
+
+test("removeSourceText: с раскладкой и без", () => {
+  assertEq(removeSourceText("D:\\src", 5),
+    "Убрать источник „D:\\src“? 5 файлов из него разложены по группам — их раскладка будет потеряна.");
+  assertEq(removeSourceText("D:\\src", 1),
+    "Убрать источник „D:\\src“? 1 файл из него разложен по группам — его раскладка будет потеряна.");
+  assertEq(removeSourceText("D:\\src", 0), "Убрать источник „D:\\src“?");
+});
+
+test("progressText", () => {
+  assertEq(progressText(1500, 30000).replace(/\s/g, " "), "Применение… 1 500 из 30 000");
+});
 
 test("plural: русские формы", () => {
   const f = (n) => plural(n, "файл", "файла", "файлов");

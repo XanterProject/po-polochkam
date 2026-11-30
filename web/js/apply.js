@@ -56,6 +56,33 @@ export function nothingToApply(s) {
   return !(s.moves || s.links || s.rmdirs);
 }
 
+export const progressText = (done, total) => `Применение… ${formatCount(done)} из ${formatCount(total)}`;
+
+const pathKey = (p) => String(p || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+
+// Сколько файлов, ещё лежащих в источнике, разложено по группам или помечено тегами:
+// их раскладка пропадёт, если источник убрать.
+export function sourceWorkCount(files, src) {
+  const root = pathKey(src) + "\\";
+  let n = 0;
+  for (const f of files || []) {
+    if (!pathKey(f.path).startsWith(root)) continue;
+    if (f.group_id !== null && f.group_id !== undefined) n++;
+    else if (f.tags && f.tags.length) n++;
+  }
+  return n;
+}
+
+export function removeSourceText(path, n) {
+  const q = `Убрать источник „${path}“?`;
+  if (!n) return q;
+  return (
+    `${q} ${formatCount(n)} ${plural(n, "файл", "файла", "файлов")} из него ` +
+    `${plural(n, "разложен", "разложены", "разложены")} по группам — ` +
+    `${plural(n, "его", "их", "их")} раскладка будет потеряна.`
+  );
+}
+
 // ---------- DOM ----------
 
 function el(tag, cls, text) {
@@ -231,7 +258,9 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
     conn.send("settings.set", { sources: [...cur, path] }).catch(fail);
   }
 
-  function removeSource(path) {
+  async function removeSource(path) {
+    const n = sourceWorkCount(store.files ? store.files() : [], path);
+    if (!(await confirm(removeSourceText(path, n), { danger: true, okLabel: "Убрать" }))) return;
     const cur = store.settings().sources || [];
     conn.send("settings.set", { sources: cur.filter((s) => s !== path) }).catch(fail);
   }
@@ -365,6 +394,10 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
     end();
     if (wasMine) reportDialog(m);
     else toast(m.error ? m.error : "Применение выполнено в другой вкладке", true);
+  });
+  conn.on("apply_progress", (m) => {
+    const t = overlay && overlay.querySelector(".apply-overlay-text");
+    if (t) t.textContent = progressText(m.done, m.total);
   });
   conn.on("apply_abandoned", () => {
     pendingRun = null;

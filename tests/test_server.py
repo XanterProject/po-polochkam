@@ -556,6 +556,35 @@ def _until_marker(ws, req=999):
         seen.append(m)
 
 
+def test_removing_source_drops_only_its_unapplied_records(client, tmp_path):
+    src, src2, dest = (str(tmp_path / n) for n in ("src", "src2", "dest"))
+    conn = client.app.state.hub.conn
+    ws, _ = connect(client)
+    try:
+        ws.send_json({"type": "settings.set", "req": 1, "sources": [src, src2], "destination": dest})
+        recv_type(ws, "patch")
+
+        def add(path, root):
+            cur = conn.execute(
+                "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns) VALUES (?,?,?,?,?,?,?)",
+                (path, root, os.path.basename(path), os.path.basename(path), "txt", 1, 1))
+            conn.commit()
+            return cur.lastrowid
+
+        unapplied = add(os.path.join(src, "a.txt"), src)
+        applied = add(os.path.join(dest, "G", "b.txt"), src)  # уже перенесён: живёт в назначении
+        other = add(os.path.join(src2, "c.txt"), src2)
+        ws.send_json({"type": "settings.set", "req": 2, "sources": [src2]})
+        assert recv_type(ws, "ack")["req"] == 2
+        p = recv_type(ws, "patch")
+        assert p["remove"] == {"files": [unapplied]}
+        assert p["settings"]["sources"] == [src2]
+        left = [r[0] for r in conn.execute("SELECT id FROM files ORDER BY id")]
+        assert left == [applied, other]
+    finally:
+        ws.__exit__(None, None, None)
+
+
 def test_ws_rejects_foreign_and_missing_origin(make_client):
     from starlette.websockets import WebSocketDisconnect
 

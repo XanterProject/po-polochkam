@@ -229,6 +229,24 @@ class Hub:
             msg["settings"] = settings
         return msg
 
+    def _drop_removed_sources(self, old: list, new: list, dest: str | None) -> list:
+        """Убранный источник: записи файлов, которые всё ещё лежат в нём (не применены),
+        удаляются — пользователь подтвердил потерю их раскладки. Уже перенесённые в
+        назначение файлы и файлы под оставшимися источниками не трогаются."""
+        keep_roots = [r for r in new if isinstance(r, str)] + ([dest] if dest else [])
+        removed = [r for r in old if isinstance(r, str) and not any(_key(r) == _key(n) for n in new)]
+        if not removed:
+            return []
+        ids = []
+        for row in self.conn.execute("SELECT id, path FROM files"):
+            p = row["path"]
+            if any(_inside(p, r) for r in removed) and not any(_inside(p, k) for k in keep_roots):
+                ids.append(row["id"])
+        if ids:
+            with self.conn:
+                self.conn.executemany("DELETE FROM files WHERE id=?", [(i,) for i in ids])
+        return ids
+
     def mutate(self, t: str, m: dict) -> dict | None:
         """Выполняет мутацию, возвращает patch (или None). Бросает ValidationError."""
         s = self.state
@@ -278,9 +296,10 @@ class Hub:
             ):
                 raise ValidationError(SRC_IN_DEST)
             new = s.set_settings(**fields)
+            dropped = self._drop_removed_sources(cur["sources"], new["sources"], new["destination"])
             if {"sources", "destination", "scan_interval_min"} & set(fields):
                 self.request_scan()  # смена путей — скан; смена интервала — будит цикл
-            return P(settings=new)
+            return P(remove={"files": dropped}, settings=new)
         raise KeyError(t)
 
     # ---------- обработка сообщения ----------

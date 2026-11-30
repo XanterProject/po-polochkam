@@ -1,6 +1,6 @@
 // Поток применения на поддельном соединении: токен плана, сбои, разрыв, возобновление/отказ.
 import { test, assertEq } from "./harness.js";
-import { createApply, reportText, resumeText, PLAN_CHANGED, PENDING_HINT, ABANDON_TEXT, CONN_LOST_APPLY } from "../apply.js";
+import { createApply, reportText, resumeText, removeSourceText, progressText, PLAN_CHANGED, PENDING_HINT, ABANDON_TEXT, CONN_LOST_APPLY } from "../apply.js";
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 async function until(fn, what) {
@@ -14,7 +14,7 @@ const $ = (sel) => document.querySelector(sel);
 let base = 0;
 const SUMMARY = (moves) => ({ moves, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 });
 
-function mkApp(send) {
+function mkApp(send, files = []) {
   base = opens().length;
   const mk = (id) => {
     const d = document.createElement("div");
@@ -36,7 +36,7 @@ function mkApp(send) {
     on: (t, fn) => (handlers[t] = handlers[t] || []).push(fn),
   };
   const settings = { destination: "D:/out", sources: ["D:/src"], scan_interval_min: 10 };
-  const store = { settings: () => settings, scan: () => ({ running: false, scanned: 0 }), subscribe() {} };
+  const store = { settings: () => settings, files: () => files, scan: () => ({ running: false, scanned: 0 }), subscribe() {} };
   createApply({ store, conn, toolbarEl, scanEl, overlayRoot });
   return { emit, log, overlayRoot, done: () => [toolbarEl, scanEl, overlayRoot].forEach((e) => e.remove()) };
 }
@@ -153,6 +153,48 @@ test("resume: отказ и подтверждение отмены -> apply.aba
   assertEq(app.log[0], ["apply.abandon", { run_id: 7 }]);
   await until(() => !$(".tb-apply").disabled, "кнопка доступна");
   assertEq($(".tb-apply").title, "");
+  app.done();
+});
+
+test("источник: × спрашивает подтверждение с числом разложенных файлов; «Отмена» ничего не шлёт", async () => {
+  const files = [
+    { path: "D:/src/a.txt", group_id: 1, tags: [] },
+    { path: "D:/src/b.txt", group_id: null, tags: [2] },
+    { path: "D:/src/c.txt", group_id: null, tags: [] },
+  ];
+  const app = mkApp(() => Promise.resolve({}), files);
+  $(".src-chip .chip-x").click();
+  await until(() => modalText() === removeSourceText("D:/src", 2), "подтверждение удаления источника");
+  assertEq(!!q(".modal.danger"), true);
+  q(".modal-cancel").click();
+  await until(() => opens().length <= base, "закрыто");
+  assertEq(app.log.length, 0);
+  $(".src-chip .chip-x").click();
+  await until(() => modalText() === removeSourceText("D:/src", 2), "подтверждение (2)");
+  q(".modal-ok").click();
+  await until(() => app.log.length === 1, "settings.set отправлен");
+  assertEq(app.log[0], ["settings.set", { sources: [] }]);
+  app.done();
+});
+
+test("источник без разложенных файлов: всё равно простое подтверждение", async () => {
+  const app = mkApp(() => Promise.resolve({}));
+  $(".src-chip .chip-x").click();
+  await until(() => modalText() === "Убрать источник „D:/src“?", "простое подтверждение");
+  q(".modal-cancel").click();
+  await until(() => opens().length <= base, "закрыто");
+  assertEq(app.log.length, 0);
+  app.done();
+});
+
+test("apply_progress обновляет текст блокирующего индикатора", async () => {
+  const app = mkApp(okSend);
+  await startAndConfirm();
+  app.emit("apply_progress", { done: 3, total: 10 });
+  assertEq($(".apply-overlay-text").textContent, progressText(3, 10));
+  app.emit("apply_result", { done: 10, failed: [], removed_dirs: [], moved: 10, links: 0 });
+  await until(() => q(".report-done"), "отчёт");
+  q(".modal-ok").click();
   app.done();
 });
 
