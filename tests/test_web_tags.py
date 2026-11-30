@@ -117,6 +117,8 @@ def test_add_rename_delete_via_ui(page):
     _key(cdp, "1")
     _modal(cdp, ".modal-input")
     assert cdp.eval("document.querySelector('.modal-backdrop.open .modal-input').value") == "Ёж-ui"
+    # prompt выделяет текст отложенно (setTimeout 0): без ожидания insertText под нагрузкой дописывается в конец
+    _w(cdp, "(() => { const i = document.querySelector('.modal-backdrop.open .modal-input'); return i.selectionStart === 0 && i.selectionEnd === i.value.length; })()", "текст выделен")
     _type(cdp, "Ёж-ui-2")
     _key(cdp, "Enter")
     _w(cdp, f"window.__app.store.tag({tid}).name === 'Ёж-ui-2'", "переименован")

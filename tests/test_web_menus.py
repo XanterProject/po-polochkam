@@ -291,6 +291,7 @@ def test_group_menu_subgroup_rename_color_collapse(page):
     _key(cdp, "2")
     _modal(cdp, ".modal-input")
     assert cdp.eval("document.querySelector('.modal-backdrop.open .modal-input').value") == "Программы"
+    _w(cdp, "(() => { const i = document.querySelector('.modal-backdrop.open .modal-input'); return i.selectionStart === 0 && i.selectionEnd === i.value.length; })()", "текст выделен")
     _type(cdp, "a/b")
     _key(cdp, "Enter")
     _w(cdp, "document.querySelectorAll('.toast:not(.info)').length > 0", "тост с ошибкой сервера")

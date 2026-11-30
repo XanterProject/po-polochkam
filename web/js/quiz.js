@@ -42,15 +42,15 @@ function untilStore(store, cond, ms = 3000) {
 
 // assignFiles — оптимистичный перенос из dnd.js (с откатом и тостом).
 export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = document.getElementById("overlay-root") }) {
-  let session = null;
+  let closeCurrent = null; // функция закрытия открытого опроса (null — закрыт)
 
   function open() {
-    if (session) return;
+    if (closeCurrent) return;
     const queue = store.unsorted().slice().sort((a, b) => collator.compare(a.name, b.name)).map((f) => f.id);
     const N = queue.length;
     let idx = 0;
     let busy = false; // идёт tag.create — повторный Enter игнорируется
-    let list = null; // {el, items, cur, tag, created}
+    let list = null; // {el, items, cur, tag, attach}
     let sugg = { items: [], cur: -1 };
     const prevFocus = document.activeElement;
     const toast = (e) => showToast(e && e.message ? e.message : String(e), overlayRoot);
@@ -201,13 +201,13 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
       const n = list.el.children[list.cur];
       if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest" });
     }
-    function openList(groups, tag, created) {
+    function openList(groups, tag, attach) {
       closeList();
       const paths = new Map(buildGroupPaths(store.groups()).map((p) => [p.id, p.path]));
       const box = el("div", "quiz-list");
       box.setAttribute("role", "listbox");
       box.tabIndex = 0;
-      list = { el: box, items: groups.map((g) => g.id), cur: 0, tag, created };
+      list = { el: box, items: groups.map((g) => g.id), cur: 0, tag, attach };
       for (const g of groups) {
         const b = btn("group-item quiz-group", paths.get(g.id) || g.name);
         b.dataset.id = g.id;
@@ -224,42 +224,48 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
     function pickGroup(gid) {
       const f = current();
       if (!f || !list) return;
-      const { tag, created } = list;
+      const { tag, attach } = list;
       assignFiles([f.id], gid);
-      if (created && tag) conn.send("tag.attach", { tag_id: tag.id, target: "group", ids: [gid] }).catch(toast);
+      if (attach && tag) conn.send("tag.attach", { tag_id: tag.id, target: "group", ids: [gid] }).catch(toast);
       idx++;
       show();
     }
 
     // ---------- подтверждение ----------
+    function setBusy(v) {
+      busy = v;
+      input.disabled = v;
+      confirmBtn.disabled = v;
+    }
     async function confirm() {
       const f = current();
       const text = input.value.trim();
       if (!f || !text || busy || list) return;
       let r = resolve(text, store);
-      let created = false;
       if (!r.tag) {
-        busy = true;
+        setBusy(true);
+        let ok = false;
         try {
           await conn.send("tag.create", { name: text });
+          ok = await untilStore(store, () => resolve(text, store).tag !== null);
         } catch (e) {
-          busy = false;
+          setBusy(false);
           toast(e);
+          if (closeCurrent) input.focus();
           return;
         }
-        await untilStore(store, () => resolve(text, store).tag !== null);
-        busy = false;
-        if (!session || current() !== f) return;
+        setBusy(false);
+        if (!closeCurrent || current() !== f) return;
+        input.focus();
+        if (!ok) return toast(new Error("Нет ответа от сервера"));
         r = resolve(text, store);
-        if (!r.tag) return toast(new Error("Тег не создан"));
-        created = true;
       }
       if (r.mode === "single") {
         assignFiles([f.id], r.groups[0].id);
         idx++;
         show();
       } else {
-        openList(r.groups, r.tag, created);
+        openList(r.groups, r.tag, r.mode === "all");
       }
     }
 
@@ -341,8 +347,8 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
     });
 
     function close() {
-      if (!session) return;
-      session = null;
+      if (!closeCurrent) return;
+      closeCurrent = null;
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onResize);
       unsub();
@@ -352,7 +358,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
       if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
     }
 
-    session = { close };
+    closeCurrent = close;
     document.addEventListener("keydown", onKey, true);
     canvas.pause();
     overlayRoot.appendChild(root);
@@ -363,5 +369,5 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
     });
   }
 
-  return { open, close: () => session && session.close(), isOpen: () => !!session };
+  return { open, close: () => closeCurrent && closeCurrent(), isOpen: () => !!closeCurrent };
 }

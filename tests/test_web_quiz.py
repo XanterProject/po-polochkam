@@ -1,4 +1,4 @@
-"""Режим опроса: сквозная проверка в headless Edge на маленькой своей БД (5 нераспределённых файлов, FakeShell)."""
+"""Режим опроса: сквозная проверка в headless Edge на маленькой своей БД (6 нераспределённых файлов, FakeShell)."""
 import json
 import os
 
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не на
 
 SOURCE = r"\\demo-server\share\Входящие"
 LONG_DIR = "\\".join(["Очень длинная вложенная папка номер %d" % i for i in range(1, 8)])
-NAMES = ["A1 Длинный путь.pdf", "A2 Счёт.pdf", "A3 Дубль.pdf", "A4 Новый тег.pdf", "A5 Последний.pdf"]
+NAMES = ["A1 Длинный путь.pdf", "A2 Счёт.pdf", "A3 Дубль.pdf", "A4 Новый тег.pdf", "A5 Пятый.pdf", "A6 Шестой.pdf"]
 
 
 def _seed(path):
@@ -24,6 +24,7 @@ def _seed(path):
     d2 = st.create_group("Дубль-2", None, 1600, 0)["id"]
     t_sch = st.create_tag("Счета")["id"]
     t_dbl = st.create_tag("Дубль")["id"]
+    st.create_tag("Пустой")  # существующий тег без папок
     st.attach_tag(t_sch, "group", [buh])
     st.attach_tag(t_dbl, "group", [d1, d2])
     rows = []
@@ -96,14 +97,14 @@ def test_quiz_flow(env, cdp_page):
     cdp = cdp_page
     url, shell, ids = env
     cdp.call("Page.navigate", url=url + "/")
-    assert _wait(cdp, "!!window.__app && window.__app.store.unsorted().length === 5 && !!document.querySelector('.world')", 150)
+    assert _wait(cdp, "!!window.__app && window.__app.store.unsorted().length === 6 && !!document.querySelector('.world')", 150)
     world_hidden = "document.querySelector('.world').style.display === 'none'"
 
-    # ---- открытие: полотно на паузе, 1 / 5, первый файл по алфавиту ----
+    # ---- открытие: полотно на паузе, 1 / 6, первый файл по алфавиту ----
     assert cdp.eval(world_hidden) is False
     _open(cdp)
     assert cdp.eval(world_hidden) is True
-    assert _counter(cdp) == "1 / 5"
+    assert _counter(cdp) == "1 / 6"
     assert _name(cdp) == NAMES[0]
     assert cdp.eval("document.activeElement.className") == "quiz-input"
     assert cdp.eval("document.getElementById('quiz-btn').closest('#sidebar') !== null")
@@ -136,7 +137,7 @@ def test_quiz_flow(env, cdp_page):
     # ---- «Пропустить» ----
     _click(cdp, *_center(cdp, ".quiz-skip"))
     _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[1], ensure_ascii=False)}", "второй файл")
-    assert _counter(cdp) == "2 / 5"
+    assert _counter(cdp) == "2 / 6"
     assert _group_of(cdp, NAMES[0]) is None  # пропущенный остался нераспределённым
 
     # ---- single: тег с одной папкой — файл уходит сразу, следующий показан ----
@@ -146,7 +147,7 @@ def test_quiz_flow(env, cdp_page):
     _arrow(cdp, "ArrowDown")
     _key(cdp, "Enter")  # подсказка подставляется и подтверждается
     _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[2], ensure_ascii=False)}", "третий файл")
-    assert _counter(cdp) == "3 / 5"
+    assert _counter(cdp) == "3 / 6"
     assert cdp.eval("document.querySelectorAll('.quiz-list').length") == 0  # список не показывался
     _w(cdp, f"window.__app.store.file({cdp.eval('window.__app.store.files().find((f) => f.name === ' + json.dumps(NAMES[1], ensure_ascii=False) + ').id')}).group_id === {ids['buh']}", "A2 в Бухгалтерии")
     assert cdp.eval("document.querySelector('.quiz-input').value") == ""
@@ -179,19 +180,28 @@ def test_quiz_flow(env, cdp_page):
     _w(cdp, f"window.__app.store.group({ids['d1']}).tags.includes({tid})", "тег назначен выбранной группе")
     assert cdp.eval(f"window.__app.store.group({ids['d2']}).tags.includes({tid})") is False
     _w(cdp, f"window.__app.store.files().find((f) => f.name === {json.dumps(NAMES[3], ensure_ascii=False)}).group_id === {ids['d1']}")
-    assert _counter(cdp) == "5 / 5"
+    assert _counter(cdp) == "5 / 6"
 
-    # ---- последний: пропуск -> «Готово» -> закрыть ----
-    _click(cdp, *_center(cdp, ".quiz-skip"))
+    # ---- существующий неиспользуемый тег: все папки, привязка к выбранной, следующий файл идёт сам ----
+    _type(cdp, "пустой")
+    _key(cdp, "Enter")
+    _w(cdp, "document.querySelectorAll('.quiz-group').length === 3", "все три папки для пустого тега")
+    _click(cdp, *_center(cdp, f'.quiz-group[data-id="{ids["d2"]}"]'))
+    _w(cdp, f"document.querySelector('.quiz-name').textContent === {json.dumps(NAMES[5], ensure_ascii=False)}", "шестой файл")
+    pid = cdp.eval("window.__app.store.tags().find((t) => t.name === 'Пустой').id")
+    _w(cdp, f"window.__app.store.group({ids['d2']}).tags.includes({pid})", "пустой тег привязан к выбранной папке")
+    _type(cdp, "Пустой")
+    _key(cdp, "Enter")  # теперь у тега одна папка — single
     _w(cdp, "document.querySelector('.quiz-done-text') && getComputedStyle(document.querySelector('.quiz-done')).display !== 'none'", "экран «Готово»")
     assert cdp.eval("document.querySelector('.quiz-done-text').textContent") == "Готово — файлы закончились"
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === {json.dumps(NAMES[5], ensure_ascii=False)}).group_id === {ids['d2']}", "A6 в папке d2")
     _click(cdp, *_center(cdp, ".quiz-done-close"))
     _w(cdp, "document.querySelectorAll('.quiz').length === 0", "слой убран")
     assert cdp.eval(world_hidden) is False  # полотно возобновлено
 
-    # ---- повторное открытие: сначала, только нераспределённые (A1, A5) ----
+    # ---- повторное открытие: сначала, только нераспределённый A1 ----
     _open(cdp)
-    assert _counter(cdp) == "1 / 2"
+    assert _counter(cdp) == "1 / 1"
     assert _name(cdp) == NAMES[0]
     # Esc закрывает опрос
     _key(cdp, "Escape")
