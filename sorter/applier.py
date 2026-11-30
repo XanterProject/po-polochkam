@@ -22,6 +22,7 @@ class FsOps(Protocol):
     def move(self, src: str, dst: str) -> None: ...
     def create_shortcut(self, lnk: str, target: str) -> None: ...
     def rmdir(self, path: str) -> bool: ...
+    def ensure_dir(self, path: str) -> None: ...
     def exists(self, path: str) -> bool: ...
 
 
@@ -46,6 +47,10 @@ class RealFs:
 
         os.makedirs(_long(ntpath.dirname(lnk)), exist_ok=True)
         shell.create_shortcut(lnk, target)
+
+    def ensure_dir(self, path: str) -> None:
+        """Создаёт папку (и родителей), если её нет; существующее не трогает."""
+        os.makedirs(_long(path), exist_ok=True)
 
     def rmdir(self, path: str) -> bool:
         """Удаляет только пустую папку. Непустая/отсутствует -> False, без ошибки."""
@@ -191,6 +196,7 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                         conn.execute("UPDATE apply_ops SET status='started', dst=? "
                                      "WHERE run_id=? AND seq=?", (dst, run_id, seq))
                         conn.commit()
+                        fs.ensure_dir(src)  # ярлык не должен указывать на несуществующую папку
                         fs.create_shortcut(dst, src)
                     finish("done")
                 elif kind == "rmdir":

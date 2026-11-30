@@ -314,3 +314,25 @@ def test_fresh_shortcut_over_existing_gets_suffix(conn, tmp_path):
     applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
     assert (dst / "H" / "G.lnk").read_text() == "foreign"
     assert fs.shortcuts == [(str(dst / "H" / "G (2).lnk"), str(dst / "G"))]
+
+
+def test_shortcut_target_folder_created_before_link(conn, tmp_path):
+    """Группа без файлов: папки ещё нет, ярлык на неё не должен указывать в пустоту."""
+    dst = tmp_path / "dst"
+    target = dst / "Пустая"
+    lnk = str(dst / "H" / "Пустая.lnk")
+    run_id = applier.start_run(conn, Plan(ops=[Op("shortcut", str(target), lnk)]))
+    fs = SpyFs()
+    res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.links == 1
+    assert target.is_dir() and os.listdir(target) == []
+    assert fs.shortcuts == [(lnk, str(target))]
+
+
+def test_shortcut_target_existing_folder_untouched(conn, tmp_path):
+    dst = tmp_path / "dst"
+    keep = mk(str(dst / "G" / "file.txt"), "keep")
+    lnk = str(dst / "H" / "G.lnk")
+    run_id = applier.start_run(conn, Plan(ops=[Op("shortcut", str(dst / "G"), lnk)]))
+    res = applier.execute(conn, run_id, SpyFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and open(keep, encoding="utf-8").read() == "keep"
