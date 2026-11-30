@@ -43,6 +43,15 @@ export function clampInterval(v) {
   return Math.min(120, Math.max(1, n));
 }
 
+export const PLAN_CHANGED = "План изменился — проверьте ещё раз";
+export const PENDING_HINT = "Сначала продолжите или отмените прерванное применение";
+export const ABANDON_TEXT = "Прерванное применение будет отменено. Уже перенесённые файлы останутся на новых местах.";
+export const CONN_LOST_APPLY = "Соединение потеряно во время применения — состояние будет показано после переподключения";
+
+export function reportText(r) {
+  return `Перемещено файлов: ${formatCount(r.moved)}, ярлыков: ${formatCount(r.links)}, удалено папок: ${formatCount((r.removed_dirs || []).length)}`;
+}
+
 export function nothingToApply(s) {
   return !(s.moves || s.links || s.rmdirs);
 }
@@ -66,9 +75,8 @@ function reportDialog(result) {
   const failed = result.failed || [];
   return openCustom((dialog, finish) => {
     dialog.classList.add("wide", "apply-report");
-    dialog.appendChild(el("div", "modal-text report-done", `Выполнено: ${formatCount(result.done)}`));
-    const dirs = (result.removed_dirs || []).length;
-    if (dirs) dialog.appendChild(el("div", "modal-text report-dirs", `Удалено пустых папок: ${formatCount(dirs)}`));
+    dialog.appendChild(el("div", "modal-text report-done", reportText(result)));
+    if (result.error) dialog.appendChild(el("div", "modal-text report-error", result.error));
     if (failed.length) {
       dialog.appendChild(el("div", "modal-text report-failed", `Не выполнено: ${formatCount(failed.length)}`));
       const wrap = el("div", "report-table");
@@ -100,14 +108,16 @@ function reportDialog(result) {
 }
 
 export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = document.getElementById("overlay-root") }) {
-  const toast = (m) => showToast(m, overlayRoot);
+  const toast = (m, info = false) => showToast(m, overlayRoot, 6000, info ? "info" : "error");
   const fail = (e) => toast(e && e.message ? e.message : String(e));
 
   let applying = false; // идёт предпросмотр/применение (блокирует кнопку)
   let picking = false;
   let overlay = null;
-  let previewWaiter = null;
+  let previewWaiter = null; // {resolve, reject}
   let resumeAsked = false;
+  let pendingRun = null; // прерванное применение, которое ещё не продолжено и не отменено
+  let mine = false; // применение запущено из этой вкладки: только она показывает отчёт
 
   // ----- панель -----
   toolbarEl.textContent = "";
@@ -173,7 +183,8 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
     destPath.textContent = dest || "не выбрано";
     destPath.title = dest;
     destPath.classList.toggle("empty", !dest);
-    applyBtn.disabled = !dest || blocked();
+    applyBtn.disabled = !dest || blocked() || !!pendingRun;
+    applyBtn.title = pendingRun ? PENDING_HINT : "";
     addBtn.disabled = picking;
     destBtn.disabled = picking;
 
@@ -264,35 +275,42 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
 
   async function run(send) {
     applying = true;
+    mine = true;
     showOverlay();
     render();
     try {
       await send(); // ack; результат придёт сообщением apply_result
     } catch (e) {
+      mine = false;
       end();
+      if (e && e.message === PLAN_CHANGED) {
+        toast(PLAN_CHANGED);
+        return startApply(); // заново: новый предпросмотр и новое подтверждение
+      }
       fail(e);
     }
   }
 
   async function startApply() {
-    if (blocked()) return;
+    if (blocked() || pendingRun) return;
     applying = true; // на время предпросмотра и вопроса
     render();
-    let summary = null;
+    let preview = null;
     try {
-      const waiting = new Promise((resolve) => (previewWaiter = resolve));
+      const waiting = new Promise((resolve, reject) => (previewWaiter = { resolve, reject }));
       try {
         await conn.send("apply.preview");
       } catch (e) {
         previewWaiter = null;
         throw e;
       }
-      summary = await waiting;
+      preview = await waiting;
     } catch (e) {
       applying = false;
       render();
       return fail(e);
     }
+    const summary = preview.summary || {};
     if (nothingToApply(summary)) {
       applying = false;
       render();
@@ -304,29 +322,65 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
       render();
       return;
     }
-    await run(() => conn.send("apply.run"));
+    await run(() => conn.send("apply.run", { token: preview.token }));
+  }
+
+  async function offerResume(m) {
+    pendingRun = { run_id: m.run_id, remaining: m.remaining };
+    render();
+    if (resumeAsked || applying) return;
+    resumeAsked = true;
+    try {
+      if (await confirm(resumeText(m.remaining), { okLabel: "Продолжить" })) {
+        pendingRun = null;
+        await run(() => conn.send("apply.resume", { run_id: m.run_id }));
+        return;
+      }
+      // отказ от продолжения: прерванный запуск нельзя оставлять висеть рядом с новым
+      if (await confirm(ABANDON_TEXT, { danger: true, okLabel: "Отменить применение", cancelLabel: "Назад" })) {
+        try {
+          await conn.send("apply.abandon", { run_id: m.run_id });
+          pendingRun = null;
+        } catch (e) {
+          fail(e);
+        }
+      }
+    } finally {
+      resumeAsked = false;
+      render();
+    }
   }
 
   conn.on("apply_preview", (m) => {
     if (previewWaiter) {
       const w = previewWaiter;
       previewWaiter = null;
-      w(m.summary || {});
+      w.resolve(m);
     }
   });
   conn.on("apply_result", (m) => {
+    const wasMine = mine;
+    mine = false;
+    pendingRun = null;
     end();
-    reportDialog(m);
+    if (wasMine) reportDialog(m);
+    else toast(m.error ? m.error : "Применение выполнено в другой вкладке", true);
   });
-  conn.on("resume_available", async (m) => {
-    if (resumeAsked || applying) return;
-    resumeAsked = true;
-    const ok = await confirm(resumeText(m.remaining));
-    resumeAsked = false;
-    if (ok) await run(() => conn.send("apply.resume", { run_id: m.run_id }));
+  conn.on("apply_abandoned", () => {
+    pendingRun = null;
+    render();
   });
+  conn.on("resume_available", offerResume);
   conn.on("close", () => {
-    previewWaiter = null;
+    if (previewWaiter) {
+      const w = previewWaiter;
+      previewWaiter = null;
+      w.reject(new Error("Соединение потеряно"));
+    }
+    if (overlay && mine) {
+      mine = false;
+      toast(CONN_LOST_APPLY);
+    }
     if (applying) end();
   });
   conn.on("error", (m) => {

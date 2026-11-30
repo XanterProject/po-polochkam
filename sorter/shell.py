@@ -55,28 +55,38 @@ def _com():
         pythoncom.CoUninitialize()
 
 
-def create_shortcut(lnk: str, target: str) -> None:
+def _write_lnk(lnk: str, target: str) -> None:
+    # COM-объекты живут только внутри этой функции: к CoUninitialize их уже нет
     import win32com.client
 
+    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+    sc.TargetPath = target
+    sc.WorkingDirectory = target
+    sc.Save()
+
+
+def _read_lnk(lnk: str) -> str:
+    import win32com.client
+
+    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+    return sc.TargetPath
+
+
+def create_shortcut(lnk: str, target: str) -> None:
     lnk = os.path.abspath(lnk)
     if os.path.exists(lnk):
         raise FileExistsError(lnk)
     os.makedirs(os.path.dirname(lnk), exist_ok=True)
     with _com():
-        sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
-        sc.TargetPath = target
-        sc.WorkingDirectory = target
-        sc.Save()
+        _write_lnk(lnk, target)
     if not os.path.exists(lnk):
         raise OSError(f"ярлык не создан: {lnk}")
 
 
 def read_shortcut(lnk: str) -> str:
-    import win32com.client
-
     lnk = _require_exists(lnk)
     with _com():
-        return win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk).TargetPath
+        return _read_lnk(lnk)
 
 
 def pick_folder(initial: str | None = None) -> str | None:

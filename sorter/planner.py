@@ -1,6 +1,8 @@
 """Чистое построение плана применения: без обращений к диску, кроме переданного exists()."""
 from __future__ import annotations
 
+import hashlib
+import json
 import ntpath
 import re
 from dataclasses import dataclass, field
@@ -22,6 +24,12 @@ class Op:
 class Plan:
     ops: list[Op] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
+
+
+def plan_token(plan: "Plan") -> str:
+    """Отпечаток упорядоченного списка операций: подтверждённый план = выполняемый план."""
+    data = json.dumps([[o.kind, o.src, o.dst, o.file_id] for o in plan.ops], ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:32]
 
 
 def _norm(p: str) -> str:
@@ -58,8 +66,25 @@ def _is_under(path: str, root: str) -> bool:
     return p != r and p.startswith(r.rstrip("\\") + "\\")
 
 
+def _link_exists(desired: str, target: str, exists, read_link) -> bool:
+    """Есть ли на диске `desired` (или вариант ` (N)`), указывающий на тот же target."""
+    base, ext = ntpath.splitext(desired)
+    cand, n = desired, 2
+    while exists(cand):
+        try:
+            cur = read_link(cand)
+        except Exception:  # noqa: BLE001 — нечитаемый ярлык считаем чужим
+            cur = None
+        if cur and _norm(cur) == _norm(target):
+            return True
+        cand = f"{base} ({n}){ext}"
+        n += 1
+    return False
+
+
 def build_plan(snap: dict, exists: Callable[[str], bool],
-               to_unc: Callable[[str], str] = lambda p: p) -> Plan:
+               to_unc: Callable[[str], str] = lambda p: p,
+               read_link: Callable[[str], str | None] = lambda p: None) -> Plan:
     dest = snap["settings"].get("destination")
     if not dest:
         raise ValueError("Не выбрана папка назначения")
@@ -117,9 +142,14 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         cont = groups.get(ln["container_group_id"])
         if tgt is None or cont is None or tgt["kind"] == "trash" or cont["kind"] == "trash":
             continue
-        dst = unique_path(ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk"), taken)
+        desired = ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk")
+        target = to_unc(group_dir(tgt["id"]))
+        if _link_exists(desired, target, exists, read_link):
+            reserved.add(_norm(desired))
+            continue  # такой ярлык уже лежит в папке: повторное применение не плодит копии
+        dst = unique_path(desired, taken)
         reserved.add(_norm(dst))
-        shortcuts.append(Op("shortcut", to_unc(group_dir(tgt["id"])), dst))
+        shortcuts.append(Op("shortcut", target, dst))
 
     # rmdir: исходные папки уходящих файлов и их предки до корня источника (не включая)
     target_dirs = [_norm(ntpath.dirname(m.dst)) for m in moves]

@@ -17,6 +17,25 @@ def test_create_and_read_shortcut(tmp_path):
     assert os.path.normcase(shell.read_shortcut(lnk)) == os.path.normcase(str(target))
 
 
+def test_shortcuts_work_repeatedly_in_worker_threads(tmp_path):
+    """COM инициализируется на каждый вызов, объекты освобождаются до CoUninitialize (применение идёт в рабочем потоке)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sorter import shell
+
+    target = tmp_path / "Цель"
+    target.mkdir()
+
+    def work(i):
+        lnk = str(tmp_path / f"л{i}.lnk")
+        shell.create_shortcut(lnk, str(target))
+        return os.path.normcase(shell.read_shortcut(lnk))
+
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(work, range(12)))
+    assert got == [os.path.normcase(str(target))] * 12
+
+
 def test_create_shortcut_refuses_overwrite(tmp_path):
     from sorter import shell
 

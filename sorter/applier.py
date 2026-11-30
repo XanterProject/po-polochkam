@@ -74,6 +74,8 @@ class ApplyResult:
     done: int
     failed: list[dict] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
+    moved: int = 0
+    links: int = 0
 
 
 def start_run(conn, plan: Plan) -> int:
@@ -99,6 +101,13 @@ def pending_run(conn) -> tuple[int, int] | None:
         "SELECT COUNT(*) FROM apply_ops WHERE run_id=? AND status IN ('pending','started')",
         (r[0],)).fetchone()[0]
     return r[0], left
+
+
+def abandon_run(conn, run_id: int) -> bool:
+    """Помечает незавершённый запуск брошенным: pending_run его больше не видит."""
+    with conn:
+        cur = conn.execute("UPDATE apply_runs SET status='abandoned' WHERE id=? AND status='running'", (run_id,))
+    return cur.rowcount > 0
 
 
 def _default_log_dir(conn) -> str | None:
@@ -217,4 +226,6 @@ def _result(conn, run_id: int) -> ApplyResult:
         failed=[{"src": r["src"], "dst": r["dst"], "error": r["error"]}
                 for r in rows if r["status"] == "failed"],
         removed_dirs=[r["dst"] for r in rows if r["kind"] == "rmdir" and r["status"] == "done"],
+        moved=sum(1 for r in rows if r["kind"] == "move" and r["status"] == "done"),
+        links=sum(1 for r in rows if r["kind"] == "shortcut" and r["status"] == "done"),
     )

@@ -220,6 +220,13 @@ def test_apply_end_to_end(share, cdp_page):
             "будет удалено пустых папок 10.\nУВЕРЕНЫ? Данное действие не обратимо."), text
         assert cdp.eval("document.activeElement.className") == "modal-cancel"
         assert cdp.eval("document.querySelector('.modal-ok').textContent") == "Применить"
+        # Enter при фокусе не на кнопке опасное действие не подтверждает
+        cdp.eval("document.activeElement.blur()")
+        _key(cdp, "Enter")
+        cdp.eval("new Promise((r) => setTimeout(r, 300))")
+        assert cdp.eval("!!document.querySelector('.modal-backdrop.open .modal.danger')") is True
+        assert _tree(src) == before and not cdp.eval("!!document.querySelector('.apply-overlay')")
+        cdp.eval("document.querySelector('.modal-cancel').focus()")
         _key(cdp, "Enter")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "окно закрыто по Enter")
         assert _tree(src) == before, "диск не должен меняться"
@@ -238,8 +245,8 @@ def test_apply_end_to_end(share, cdp_page):
         report = cdp.eval("document.querySelector('.apply-report').innerText")
         logs = os.path.join(os.path.dirname(share["db"]), "logs")
         log_text = "".join(_read(os.path.join(logs, f)) for f in sorted(os.listdir(logs))) if os.path.isdir(logs) else ""
-        assert cdp.eval("document.querySelector('.report-done').textContent") == "Выполнено: 21", report + "\n" + log_text
-        assert cdp.eval("document.querySelector('.report-dirs').textContent") == "Удалено пустых папок: 10"
+        assert cdp.eval("document.querySelector('.report-done').textContent") == (
+            "Перемещено файлов: 10, ярлыков: 1, удалено папок: 10"), report + "\n" + log_text
         assert cdp.eval("!!document.querySelector('.report-table')") is False  # ошибок нет
         _press(cdp, ".apply-report .modal-ok")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "отчёт закрыт")
@@ -293,12 +300,12 @@ def test_apply_end_to_end(share, cdp_page):
         assert cdp.eval("[...document.querySelectorAll('.src-chip .chip-path')].map((e) => e.textContent)") == [src]
         assert cdp.eval("document.querySelectorAll('.modal-backdrop').length") == 0  # прерванного применения нет
         _settle(cdp)
-        # без ярлыка применять больше нечего (ярлык планировщик создал бы заново с суффиксом): уведомление, диалога нет
-        _send(cdp, "link.delete", id=cdp.eval("window.__app.store.links()[0].id"))
-        _w(cdp, "window.__app.store.links().length === 0", "ярлык удалён")
+        # повторное применение: ярлык уже лежит и указывает на ту же папку — «ярлыков 0», дубль не создаётся
+        assert cdp.eval("window.__app.store.links().length") == 1
         _press(cdp, ".tb-apply")
         _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent.startsWith('Применять нечего'))", "нечего применять")
         assert cdp.eval("document.querySelectorAll('.modal-backdrop').length") == 0
+        assert sorted(f for f in os.listdir(os.path.join(out, "Документы")) if f.endswith(".lnk")) == ["Отчёты.lnk"]
         assert not cdp.errors, cdp.errors
 
 
@@ -321,7 +328,7 @@ def test_apply_report_shows_failures(share, cdp_page):
             _w(cdp, "!!document.querySelector('.modal-backdrop.open .modal.danger')", "подтверждение")
             _press(cdp, ".modal-backdrop.open .modal-ok")
             _w(cdp, "!!document.querySelector('.apply-report')", "отчёт")
-        assert cdp.eval("document.querySelector('.report-done').textContent").startswith("Выполнено: ")
+        assert cdp.eval("document.querySelector('.report-done').textContent").startswith("Перемещено файлов: 9, ярлыков: 0")
         assert cdp.eval("document.querySelector('.report-failed').textContent") == "Не выполнено: 1"
         assert cdp.eval("[...document.querySelectorAll('.report-table th')].map((t) => t.textContent)") == ["Откуда", "Куда", "Причина"]
         row = cdp.eval("[...document.querySelectorAll('.report-table tbody tr')].map((r) => [...r.children].map((c) => c.textContent))")
@@ -334,31 +341,3 @@ def test_apply_report_shows_failures(share, cdp_page):
         assert not cdp.errors, cdp.errors
 
 
-def test_resume_prompt_after_crash(tmp_path, cdp_page):
-    cdp = cdp_page
-    d1, d2 = tmp_path / "пустая1", tmp_path / "пустая2"
-    d1.mkdir()
-    d2.mkdir()
-    db_path = str(tmp_path / "state.db")
-    conn = db.connect(db_path)
-    applier.start_run(conn, Plan(ops=[Op("rmdir", None, str(d1)), Op("rmdir", None, str(d2))], summary={}))
-    conn.close()  # «сбой»: журнал записан, ничего не выполнено
-    with run_server(db_path, PickShell(), scanner=False) as url:
-        _open(cdp, url)
-        _w(cdp, "!!document.querySelector('.modal-backdrop.open')", "вопрос о возобновлении")
-        assert cdp.eval("document.querySelector('.modal-backdrop.open .modal-text').textContent") == (
-            "Предыдущее применение прервано, осталось 2 операции. Продолжить?")
-        _press(cdp, ".modal-backdrop.open .modal-cancel")  # отказ: ничего не происходит
-        _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "окно закрыто")
-        assert d1.exists() and d2.exists()
-        assert cdp.eval("!!document.querySelector('.apply-overlay')") is False
-        # при следующем открытии предложат снова
-        _open(cdp, url)
-        _w(cdp, "!!document.querySelector('.modal-backdrop.open')", "вопрос предложен снова")
-        _hook_overlay(cdp)
-        _press(cdp, ".modal-backdrop.open .modal-ok")
-        _w(cdp, "!!document.querySelector('.apply-report')", "отчёт о возобновлении")
-        assert cdp.eval("document.querySelector('.report-done').textContent") == "Выполнено: 2"
-        assert not d1.exists() and not d2.exists()
-        _press(cdp, ".apply-report .modal-ok")
-        assert not cdp.errors, cdp.errors

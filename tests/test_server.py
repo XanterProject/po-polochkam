@@ -69,6 +69,11 @@ def connect(client):
     return ws, snap
 
 
+def preview_token(ws, req=90):
+    ws.send_json({"type": "apply.preview", "req": req})
+    return recv_type(ws, "apply_preview")["token"]
+
+
 def test_snapshot_on_connect(client):
     ws, snap = connect(client)
     try:
@@ -209,7 +214,7 @@ def test_scan_apply_and_shell(make_client, shell, tmp_path):
             picked = recv_type(ws, "picked")
             assert picked["req"] == 6 and picked["path"] == r"C:\picked"
 
-            ws.send_json({"type": "apply.run", "req": 9})
+            ws.send_json({"type": "apply.run", "req": 9, "token": preview_token(ws)})
             res = recv_type(ws, "apply_result")
             assert res["failed"] == [] and res["done"] >= 1
             recv_type(ws, "snapshot")
@@ -280,7 +285,7 @@ def test_mutation_rejected_during_apply(make_client, monkeypatch, tmp_path):
         try:
             a.send_json({"type": "settings.set", "destination": str(tmp_path / "dest")})
             recv_type(a, "patch")
-            a.send_json({"type": "apply.run", "req": 1})
+            a.send_json({"type": "apply.run", "req": 1, "token": preview_token(a)})
             assert started.wait(10)
             b.send_json({"type": "group.create", "req": 2, "parent_id": None, "name": "Х", "x": 0, "y": 0})
             err = recv_type(b, "error")
@@ -366,3 +371,105 @@ def test_running_instance(monkeypatch):
 
     monkeypatch.setattr(main_module.urllib.request, "urlopen", refuse)
     assert main_module.running_instance() is False
+
+
+# ---------- ревью задачи 13: токен плана, сбои применения, отказ от прерванного запуска ----------
+
+
+def _setup_one_file(ws, src, dest):
+    ws.send_json({"type": "settings.set", "req": 1, "sources": [str(src)], "destination": str(dest)})
+    recv_type(ws, "ack")
+    snap = recv_type(ws, "snapshot")
+    while not snap["files"]:
+        ws.send_json({"type": "scan.now"})
+        snap = recv_type(ws, "snapshot")
+    ws.send_json({"type": "group.create", "parent_id": None, "name": "Г", "x": 0, "y": 0})
+    gid = recv_type(ws, "patch")["upsert"]["groups"][0]["id"]
+    return snap["files"][0]["id"], gid
+
+
+def test_apply_run_requires_token_and_detects_changed_plan(make_client, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            fid, gid = _setup_one_file(ws, src, dest)
+            # без токена — ошибка, диск не тронут
+            ws.send_json({"type": "apply.run", "req": 5})
+            err = recv_type(ws, "error")
+            assert err["req"] == 5 and "токен" in err["message"]
+            assert (src / "a.txt").exists()
+            # предпросмотр -> состояние меняется (другая вкладка/скан) -> запуск со старым токеном отклонён
+            old = preview_token(ws)
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            recv_type(ws, "patch")
+            ws.send_json({"type": "apply.run", "req": 6, "token": old})
+            err = recv_type(ws, "error")
+            assert err["req"] == 6 and err["message"] == "План изменился — проверьте ещё раз"
+            assert (src / "a.txt").exists() and not (dest / "Г").exists()
+            assert c.app.state.hub.applying is False
+            # свежий токен проходит
+            ws.send_json({"type": "apply.run", "req": 7, "token": preview_token(ws)})
+            assert recv_type(ws, "apply_result")["done"] >= 1
+            assert (dest / "Г" / "a.txt").exists()
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_apply_failure_always_answers_with_error(make_client, monkeypatch, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+
+    def boom(*a, **k):
+        raise RuntimeError("сбой диска")
+
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            fid, gid = _setup_one_file(ws, src, dest)
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            recv_type(ws, "patch")
+            monkeypatch.setattr(applier, "execute", boom)
+            ws.send_json({"type": "apply.run", "req": 8, "token": preview_token(ws)})
+            res = recv_type(ws, "apply_result")
+            assert res["error"] == "Ошибка применения: сбой диска"
+            assert res["done"] == 0 and res["failed"] == []
+            recv_type(ws, "snapshot")
+            assert c.app.state.hub.applying is False
+            assert (src / "a.txt").exists()
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_pending_run_blocks_apply_and_can_be_abandoned(make_client, tmp_path):
+    conn = db.connect(str(tmp_path / "state.db"))
+    run_id = applier.start_run(conn, Plan(ops=[Op("rmdir", None, str(tmp_path / "nope"))]))
+    conn.close()
+    with make_client() as c:
+        with c.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+            assert ws.receive_json()["type"] == "resume_available"
+            ws.send_json({"type": "settings.set", "destination": str(tmp_path / "dest")})
+            recv_type(ws, "patch")
+            ws.send_json({"type": "apply.run", "req": 3, "token": preview_token(ws)})
+            err = recv_type(ws, "error")
+            assert err["message"] == "Сначала продолжите или отмените прерванное применение"
+            ws.send_json({"type": "apply.abandon", "req": 4, "run_id": run_id + 100})
+            assert "не найдено" in recv_type(ws, "error")["message"]
+            ws.send_json({"type": "apply.abandon", "req": 5, "run_id": run_id})
+            assert recv_type(ws, "ack")["req"] == 5
+            assert recv_type(ws, "apply_abandoned")["run_id"] == run_id
+            assert applier.pending_run(c.app.state.hub.conn) is None
+            ws.send_json({"type": "apply.resume", "req": 6, "run_id": run_id})
+            assert "не найдено" in recv_type(ws, "error")["message"]
+            ws.send_json({"type": "apply.run", "req": 7, "token": preview_token(ws)})
+            recv_type(ws, "ack")  # теперь запуск разрешён
+        with c.websocket_connect("/ws") as ws2:
+            ws2.receive_json()
+            ws2.send_json({"type": "nothing"})
+            assert recv_type(ws2, "error")  # resume_available не приходит

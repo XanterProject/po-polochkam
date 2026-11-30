@@ -1,0 +1,165 @@
+// Поток применения на поддельном соединении: токен плана, сбои, разрыв, возобновление/отказ.
+import { test, assertEq } from "./harness.js";
+import { createApply, reportText, resumeText, PLAN_CHANGED, PENDING_HINT, ABANDON_TEXT, CONN_LOST_APPLY } from "../apply.js";
+
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, what) {
+  for (let i = 0; i < 200; i++) {
+    if (fn()) return;
+    await tick();
+  }
+  throw new Error("не дождались: " + what);
+}
+const $ = (sel) => document.querySelector(sel);
+let base = 0;
+const SUMMARY = (moves) => ({ moves, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 });
+
+function mkApp(send) {
+  base = opens().length;
+  const mk = (id) => {
+    const d = document.createElement("div");
+    d.id = id;
+    document.body.appendChild(d);
+    return d;
+  };
+  const toolbarEl = mk("ap-toolbar");
+  const scanEl = mk("ap-scan");
+  const overlayRoot = mk("ap-overlay");
+  const handlers = {};
+  const log = [];
+  const emit = (t, m) => (handlers[t] || []).forEach((f) => f(m));
+  const conn = {
+    send: (type, payload = {}) => {
+      log.push([type, payload]);
+      return send(type, payload, emit);
+    },
+    on: (t, fn) => (handlers[t] = handlers[t] || []).push(fn),
+  };
+  const settings = { destination: "D:/out", sources: ["D:/src"], scan_interval_min: 10 };
+  const store = { settings: () => settings, scan: () => ({ running: false, scanned: 0 }), subscribe() {} };
+  createApply({ store, conn, toolbarEl, scanEl, overlayRoot });
+  return { emit, log, overlayRoot, done: () => [toolbarEl, scanEl, overlayRoot].forEach((e) => e.remove()) };
+}
+const opens = () => [...document.querySelectorAll(".modal-backdrop.open")];
+const top = () => opens().pop();
+const q = (sel) => (top() ? top().querySelector(sel) : null);
+const modalText = () => (q(".modal-text") || {}).textContent;
+const okSend = (type, payload, emit) => {
+  if (type === "apply.preview") setTimeout(() => emit("apply_preview", { summary: SUMMARY(1), token: "t1" }), 0);
+  return Promise.resolve({});
+};
+
+async function startAndConfirm() {
+  $(".tb-apply").click();
+  await until(() => (modalText() || "").startsWith("Будет перемещено"), "окно подтверждения");
+  q(".modal-ok").click();
+  await until(() => $(".apply-overlay"), "индикатор применения");
+}
+
+test("reportText: раздельные счётчики", () => {
+  assertEq(reportText({ moved: 12500, links: 2, removed_dirs: ["a", "b", "c"] }).replace(/\s/g, " "),
+    "Перемещено файлов: 12 500, ярлыков: 2, удалено папок: 3");
+});
+
+test("apply: run уходит с токеном предпросмотра", async () => {
+  const app = mkApp(okSend);
+  await startAndConfirm();
+  assertEq(app.log.map((l) => l[0]), ["apply.preview", "apply.run"]);
+  assertEq(app.log[1][1], { token: "t1" });
+  app.emit("apply_result", { done: 1, failed: [], removed_dirs: [], moved: 1, links: 0 });
+  await until(() => q(".report-done"), "отчёт");
+  q(".modal-ok").click();
+  app.done();
+});
+
+test("apply: разрыв соединения во время применения снимает индикатор и объясняет", async () => {
+  const app = mkApp(okSend);
+  await startAndConfirm();
+  app.emit("close", {});
+  assertEq(!!$(".apply-overlay"), false);
+  assertEq(app.overlayRoot.querySelector(".toast").textContent, CONN_LOST_APPLY);
+  assertEq($(".tb-apply").disabled, false);
+  app.done();
+});
+
+test("apply: apply_result с error снимает индикатор и показывает причину в отчёте", async () => {
+  const app = mkApp(okSend);
+  await startAndConfirm();
+  app.emit("apply_result", { done: 0, failed: [], removed_dirs: [], moved: 0, links: 0, error: "Ошибка применения: сбой диска" });
+  await until(() => q(".report-error"), "ошибка в отчёте");
+  assertEq(!!$(".apply-overlay"), false);
+  assertEq(q(".report-error").textContent, "Ошибка применения: сбой диска");
+  q(".modal-ok").click();
+  app.done();
+});
+
+test("apply: «План изменился» -> автоматический повторный предпросмотр и новое подтверждение", async () => {
+  let runs = 0;
+  let previews = 0;
+  const app = mkApp((type, payload, emit) => {
+    if (type === "apply.preview") {
+      const n = ++previews;
+      setTimeout(() => emit("apply_preview", { summary: SUMMARY(n === 1 ? 1 : 2), token: "t" + n }), 0);
+    }
+    if (type === "apply.run" && ++runs === 1) return Promise.reject(new Error(PLAN_CHANGED));
+    return Promise.resolve({});
+  });
+  $(".tb-apply").click();
+  await until(() => (modalText() || "").startsWith("Будет перемещено"), "первое подтверждение");
+  q(".modal-ok").click();
+  await until(() => (modalText() || "").includes("перемещено 2 файла"), "второе подтверждение с новыми числами");
+  assertEq(app.log.map((l) => l[0]), ["apply.preview", "apply.run", "apply.preview"]);
+  assertEq(!!$(".apply-overlay"), false);
+  q(".modal-cancel").click();
+  await until(() => opens().length <= base, "закрыто");
+  app.done();
+});
+
+test("apply: разрыв во время предпросмотра не оставляет кнопку заблокированной", async () => {
+  const app = mkApp(() => Promise.resolve({}));
+  $(".tb-apply").click();
+  await tick(30);
+  assertEq($(".tb-apply").disabled, true);
+  app.emit("close", {});
+  await until(() => !$(".tb-apply").disabled, "кнопка снова доступна");
+  assertEq(!!app.overlayRoot.querySelector(".toast"), true);
+  app.done();
+});
+
+test("resume: отказ -> второе подтверждение; «Назад» ничего не делает, «Применить» заблокирована", async () => {
+  const app = mkApp(() => Promise.resolve({}));
+  app.emit("resume_available", { run_id: 7, remaining: 3 });
+  await until(() => modalText() === resumeText(3), "вопрос о возобновлении");
+  assertEq(modalText(), resumeText(3));
+  q(".modal-cancel").click();
+  await until(() => modalText() === ABANDON_TEXT, "подтверждение отмены");
+  assertEq(!!q(".modal.danger"), true);
+  q(".modal-cancel").click();
+  await until(() => opens().length <= base, "закрыто");
+  assertEq(app.log.length, 0);
+  assertEq($(".tb-apply").disabled, true);
+  assertEq($(".tb-apply").title, PENDING_HINT);
+  app.done();
+});
+
+test("resume: отказ и подтверждение отмены -> apply.abandon, «Применить» снова доступна", async () => {
+  const app = mkApp(() => Promise.resolve({}));
+  app.emit("resume_available", { run_id: 7, remaining: 1 });
+  await until(() => modalText() === resumeText(1), "вопрос");
+  q(".modal-cancel").click();
+  await until(() => modalText() === ABANDON_TEXT, "подтверждение отмены");
+  q(".modal-ok").click();
+  await until(() => app.log.length === 1 && opens().length <= base, "apply.abandon отправлен");
+  assertEq(app.log[0], ["apply.abandon", { run_id: 7 }]);
+  await until(() => !$(".tb-apply").disabled, "кнопка доступна");
+  assertEq($(".tb-apply").title, "");
+  app.done();
+});
+
+test("apply_result не из этой вкладки: отчёт не открывается, только уведомление", async () => {
+  const app = mkApp(() => Promise.resolve({}));
+  app.emit("apply_result", { done: 1, failed: [], removed_dirs: [], moved: 1, links: 0 });
+  assertEq(opens().length, base);
+  assertEq(app.overlayRoot.querySelector(".toast.info").textContent, "Применение выполнено в другой вкладке");
+  app.done();
+});

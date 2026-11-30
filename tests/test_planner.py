@@ -140,6 +140,49 @@ def test_shortcut_name_conflict_gets_suffix():
     assert plan.ops[0].dst == "D:\\Dest\\B\\A (2).lnk"
 
 
+def _link_snap():
+    return mk_snap(
+        groups=[mk_group(1, "A"), mk_group(2, "B")],
+        links=[{"id": 1, "target_group_id": 1, "container_group_id": 2}],
+    )
+
+
+def test_existing_shortcut_to_same_target_is_not_recreated():
+    existing = {"D:\\Dest\\B\\A.lnk"}
+    plan = build_plan(_link_snap(), lambda p: p in existing, read_link=lambda p: "D:\\Dest\\A")
+    assert plan.ops == [] and plan.summary["links"] == 0
+
+
+def test_existing_suffixed_shortcut_to_same_target_is_not_recreated():
+    existing = {"D:\\Dest\\B\\A.lnk", "D:\\Dest\\B\\A (2).lnk"}
+    targets = {"D:\\Dest\\B\\A.lnk": "D:\\Other", "D:\\Dest\\B\\A (2).lnk": "d:\\dest\\a"}
+    plan = build_plan(_link_snap(), lambda p: p in existing, read_link=targets.get)
+    assert plan.summary["links"] == 0
+
+
+def test_existing_shortcut_to_other_target_or_unreadable_gets_new_suffix():
+    existing = {"D:\\Dest\\B\\A.lnk"}
+    other = build_plan(_link_snap(), lambda p: p in existing, read_link=lambda p: "D:\\Elsewhere")
+    assert [o.dst for o in other.ops] == ["D:\\Dest\\B\\A (2).lnk"]
+    unreadable = build_plan(_link_snap(), lambda p: p in existing)  # read_link по умолчанию: None
+    assert [o.dst for o in unreadable.ops] == ["D:\\Dest\\B\\A (2).lnk"]
+
+    def boom(p):
+        raise OSError("битый ярлык")
+
+    broken = build_plan(_link_snap(), lambda p: p in existing, read_link=boom)
+    assert [o.dst for o in broken.ops] == ["D:\\Dest\\B\\A (2).lnk"]
+
+
+def test_plan_token_depends_on_ordered_ops():
+    from sorter.planner import Op, Plan, plan_token
+
+    a, b = Op("rmdir", None, "x"), Op("rmdir", None, "y")
+    assert plan_token(Plan(ops=[a, b])) == plan_token(Plan(ops=[a, b]))
+    assert plan_token(Plan(ops=[a, b])) != plan_token(Plan(ops=[b, a]))
+    assert plan_token(Plan(ops=[a])) != plan_token(Plan(ops=[a, b]))
+
+
 def test_rmdirs_deepest_first_and_stop_at_root():
     snap = mk_snap(files=[
         mk_file(1, "a\\b\\c\\x.pdf", group_id=1),

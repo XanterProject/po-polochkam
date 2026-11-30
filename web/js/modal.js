@@ -31,6 +31,8 @@ function onKey(e) {
     }
     e.preventDefault();
     e.stopPropagation();
+    // опасное действие Enter не подтверждает: только нажатие самой кнопки OK
+    if (top.dialog.classList.contains("danger")) return;
     top.ok();
   } else if (e.key === "Tab") {
     const items = [...top.dialog.querySelectorAll(FOCUSABLE)];

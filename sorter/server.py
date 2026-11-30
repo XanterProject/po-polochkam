@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import applier, db, scanner
 from . import shell as shell_module
-from .planner import build_plan
+from .planner import build_plan, plan_token
 from .state import State, ValidationError
 
 log = logging.getLogger(__name__)
@@ -22,6 +22,9 @@ log = logging.getLogger(__name__)
 BUSY_APPLY = "Идёт применение"
 BUSY_SCAN = "Идёт сканирование, подождите"
 NOT_FOUND = "Объект не найден"
+PLAN_CHANGED = "План изменился — проверьте ещё раз"
+NO_TOKEN = "Не указан токен плана: сначала выполните предпросмотр"
+PENDING_RUN = "Сначала продолжите или отмените прерванное применение"
 SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
 
 
@@ -149,22 +152,49 @@ class Hub:
             raise ValidationError("Файл не найден")
         return row["path"]
 
-    async def _apply(self, make_run) -> None:
-        """make_run(conn) -> run_id; выполняется в потоке. Блокирует мутации и сканы."""
-        try:  # флаг applying уже выставлен вызывающим
-            def work():
-                conn = db.connect(self.db_path)
-                try:
-                    run_id = make_run(conn)
-                    return applier.execute(conn, run_id, applier.RealFs(), log_dir=self.log_dir)
-                finally:
-                    conn.close()
+    def _read_link(self, path: str):
+        fn = getattr(self.shell, "read_shortcut", None) or shell_module.read_shortcut
+        try:
+            return fn(path)
+        except Exception:  # noqa: BLE001 — нечитаемый ярлык = неизвестная цель
+            return None
 
+    def _build(self, snap: dict):
+        return build_plan(snap, os.path.exists, to_unc, self._read_link)
+
+    async def _apply(self, make_run) -> None:
+        """make_run(conn) -> run_id; выполняется в потоке. Блокирует мутации и сканы.
+        Клиент ВСЕГДА получает apply_result: при сбое — с полем error."""
+        holder: dict = {}
+
+        def work():
+            conn = db.connect(self.db_path)
+            try:
+                holder["run_id"] = make_run(conn)
+                return applier.execute(conn, holder["run_id"], applier.RealFs(), log_dir=self.log_dir)
+            finally:
+                conn.close()
+
+        result, error = None, None
+        try:
             result = await asyncio.to_thread(work)
+        except Exception as e:  # noqa: BLE001
+            log.exception("Применение не удалось")
+            error = f"Ошибка применения: {e}"
         finally:
             self.applying = False
-        await self.broadcast({"type": "apply_result", "done": result.done, "failed": result.failed,
-                              "removed_dirs": result.removed_dirs})
+        msg = {"type": "apply_result", "done": 0, "failed": [], "removed_dirs": [], "moved": 0, "links": 0}
+        if result is None and holder.get("run_id") is not None:
+            try:  # что успело записаться в журнал
+                result = applier._result(self.conn, holder["run_id"])
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось прочитать журнал")
+        if result is not None:
+            msg.update(done=result.done, failed=result.failed, removed_dirs=result.removed_dirs,
+                       moved=result.moved, links=result.links)
+        if error:
+            msg["error"] = error
+        await self.broadcast(msg)
         await self.broadcast(self.snapshot_msg())
 
     # ---------- патчи ----------
@@ -271,23 +301,40 @@ class Hub:
                 return await self.send(ws, {"type": "picked", "req": req, "path": path})
             if t == "apply.preview":
                 snap = self.state.snapshot()
-                plan = await asyncio.to_thread(build_plan, snap, os.path.exists, to_unc)
+                plan = await asyncio.to_thread(self._build, snap)
                 await ack()
-                return await self.send(ws, {"type": "apply_preview", "summary": plan.summary})
+                return await self.send(ws, {"type": "apply_preview", "summary": plan.summary,
+                                            "token": plan_token(plan)})
             if t in ("apply.run", "apply.resume") and not self.applying and self.scan_running:
                 return await err(BUSY_SCAN)
             if t == "apply.run":
                 if self.applying:
                     return await err(BUSY_APPLY)
+                token = m.get("token")
+                if not token:
+                    return await err(NO_TOKEN)
+                if applier.pending_run(self.conn) is not None:
+                    return await err(PENDING_RUN)
                 self.applying = True  # закрываем окно гонки до построения плана
                 try:
                     snap = self.state.snapshot()
-                    plan = await asyncio.to_thread(build_plan, snap, os.path.exists, to_unc)
+                    plan = await asyncio.to_thread(self._build, snap)
                 except BaseException:
                     self.applying = False
                     raise
+                if plan_token(plan) != token:  # подтверждали один план, сейчас получился другой
+                    self.applying = False
+                    return await err(PLAN_CHANGED)
                 await ack()
                 return await self._apply(lambda conn: applier.start_run(conn, plan))
+            if t == "apply.abandon":
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                run_id = m["run_id"]
+                if not applier.abandon_run(self.conn, run_id):
+                    return await err("Незавершённое применение не найдено")
+                await ack()
+                return await self.broadcast({"type": "apply_abandoned", "run_id": run_id})
             if t == "apply.resume":
                 if self.applying:
                     return await err(BUSY_APPLY)

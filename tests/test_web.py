@@ -70,9 +70,16 @@ def dump_dom(url, tmp_path):
     return r.stdout.decode("utf-8", "replace")
 
 
-def test_js_unit_tests(base_url, tmp_path):
-    dom = dump_dom(base_url + "/tests.html", tmp_path)
-    assert "ALL PASS" in dom, dom[-3000:]
+def test_js_unit_tests(base_url, cdp_page):
+    # в реальном времени (не virtual-time): часть тестов ждёт таймеры и анимации
+    cdp_page.call("Page.navigate", url=base_url + "/tests.html")
+    text = ""
+    for _ in range(300):
+        text = cdp_page.eval("(document.getElementById('results') || {}).textContent || ''")
+        if text and text != "running…":
+            break
+        time.sleep(0.2)
+    assert text.splitlines()[-1].startswith("ALL PASS"), text[-3000:]
 
 
 def test_main_layout(base_url, tmp_path):
