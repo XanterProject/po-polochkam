@@ -2,7 +2,7 @@ import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
 
 const file = (id, name, group_id = null, extra = {}) => ({
-  id, path: "C:\s\\" + name, source_root: "C:\s", rel_path: name, name, ext: "", size: 1,
+  id, path: "C:\\s\\" + name, source_root: "C:\\s", rel_path: name, name, ext: "", size: 1,
   mtime_ns: 1, group_id, tags: [], ...extra,
 });
 const group = (id, name, parent_id = null, extra = {}) => ({

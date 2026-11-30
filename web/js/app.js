@@ -60,8 +60,12 @@ store.subscribe(() => {
 
 document.getElementById("theme-toggle").addEventListener("click", () => {
   const next = store.settings().theme === "light" ? "dark" : "light";
-  applyTheme(next);
-  conn.send("settings.set", { theme: next }).catch((e) => console.warn(e.message));
+  const prev = store.settings().theme || "dark";
+  store.applyPatch({ settings: { theme: next } }); // оптимистично, подписчик применит тему
+  conn.send("settings.set", { theme: next }).catch((e) => {
+    console.warn(e.message);
+    store.applyPatch({ settings: { theme: prev } });
+  });
 });
 const sb = document.getElementById("sidebar");
 document.getElementById("sidebar-toggle").addEventListener("click", () => {

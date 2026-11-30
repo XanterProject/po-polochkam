@@ -1,8 +1,10 @@
 // Соединение с сервером: req/ack, подписки, автопереподключение 1→2→5 с.
 const DELAYS = [1000, 2000, 5000];
 
-export function connect(url) {
-  url = url || `ws://${location.host}/ws`;
+export function connect(opts = {}) {
+  const url = opts.url || `ws://${location.host}/ws`;
+  const WS = opts.WebSocketImpl || WebSocket;
+  const setTimeoutFn = opts.setTimeout || ((fn, ms) => setTimeout(fn, ms));
   const handlers = new Map();
   const pending = new Map();
   let queue = [];
@@ -21,10 +23,10 @@ export function connect(url) {
       }
     }
   };
-  const raw = (type, payload, req) => ws.send(JSON.stringify({ type, ...payload, req }));
+  const raw = (type, payload, req) => ws.send(JSON.stringify({ ...payload, type, req }));
 
   function open() {
-    ws = new WebSocket(url);
+    ws = new WS(url);
     ws.onopen = () => emit("open", {});
     ws.onmessage = (ev) => {
       let msg;
@@ -58,7 +60,7 @@ export function connect(url) {
       emit("close", { attempt });
       const d = DELAYS[Math.min(attempt, DELAYS.length - 1)];
       attempt++;
-      setTimeout(open, d);
+      setTimeoutFn(open, d);
     };
     ws.onerror = () => {};
   }

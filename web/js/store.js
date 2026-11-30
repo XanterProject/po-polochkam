@@ -11,9 +11,12 @@ export function createStore() {
   // кэш индексов сбрасывается при любом изменении
   let cache = null;
 
+  const notify = () => {
+    for (const fn of [...subs]) fn();
+  };
   const changed = () => {
     cache = null;
-    for (const fn of [...subs]) fn();
+    notify();
   };
   const idx = () => {
     if (cache) return cache;
@@ -57,7 +60,7 @@ export function createStore() {
     },
     setScan(s) {
       scan = { ...scan, ...s };
-      changed();
+      notify(); // индексы файлов/групп не затрагиваются
     },
     subscribe(fn) {
       subs.add(fn);
