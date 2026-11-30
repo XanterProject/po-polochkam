@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ntpath
+import re
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
@@ -38,6 +39,18 @@ def unique_path(path: str, taken: Callable[[str], bool]) -> str:
         if not taken(cand):
             return cand
         n += 1
+
+
+def _in_place(current: str, desired: str) -> bool:
+    """Тот же путь или тот же каталог и имя вида `<stem> (N)<ext>`, N>=2 (результат unique_path)."""
+    c, d = _norm(current), _norm(desired)
+    if c == d:
+        return True
+    if ntpath.dirname(c) != ntpath.dirname(d):
+        return False
+    stem, ext = ntpath.splitext(ntpath.basename(d))
+    m = re.fullmatch(re.escape(stem) + r" \((\d+)\)" + re.escape(ext), ntpath.basename(c))
+    return m is not None and int(m.group(1)) >= 2
 
 
 def _is_under(path: str, root: str) -> bool:
@@ -79,8 +92,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     reserved: set[str] = set()
     pending = []
     for f, desired, kind in wanted:
-        if _norm(f["path"]) == _norm(desired):
-            reserved.add(_norm(desired))
+        if _in_place(f["path"], desired):
+            reserved.add(_norm(f["path"]))
         else:
             pending.append((f, desired, kind))
 

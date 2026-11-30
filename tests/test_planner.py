@@ -175,3 +175,46 @@ def test_summary_counts():
     plan = build_plan(snap, nothing)
     assert plan.summary == {"moves": 4, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0}
     assert isinstance(plan, Plan)
+
+
+def test_collision_renamed_file_is_in_place_on_reapply():
+    f = mk_file(1, "a.pdf", group_id=1, path="D:\\Dest\\G\\a (2).pdf")
+    snap = mk_snap(files=[f], groups=[mk_group(1, "G")])
+    plan = build_plan(snap, lambda p: ntpath.normcase(p) == "d:\\dest\\g\\a.pdf")
+    assert plan.ops == []
+
+
+def test_collision_renamed_in_trash_and_unsorted_is_in_place():
+    t = mk_file(1, "x\\a.pdf", group_id=1, path="D:\\Dest\\!УДАЛЕНИЕ!\\x\\a (3).pdf")
+    u = mk_file(2, "y\\b", path="D:\\Dest\\Не распределённое\\y\\b (2)")
+    snap = mk_snap(files=[t, u], groups=[mk_group(1, "!УДАЛЕНИЕ!", kind="trash")])
+    assert build_plan(snap, lambda p: True).ops == []
+
+
+def test_own_path_never_conflicts_with_itself():
+    a = mk_file(1, "a.pdf", group_id=1, path="D:\\Dest\\G\\a.pdf")
+    b = mk_file(2, "a.pdf", group_id=1, path="D:\\Dest\\G\\A (2).PDF")
+    snap = mk_snap(files=[a, b], groups=[mk_group(1, "G")])
+    assert build_plan(snap, lambda p: True).ops == []
+
+
+def test_suffix_variant_in_other_dir_or_other_number_still_moves():
+    f = mk_file(1, "a.pdf", group_id=1, path="D:\\Dest\\H\\a (2).pdf")
+    g = mk_file(2, "a.pdf", group_id=1, path="D:\\Dest\\G\\a (1).pdf")
+    snap = mk_snap(files=[f, g], groups=[mk_group(1, "G")])
+    assert len([o for o in build_plan(snap, nothing).ops if o.kind == "move"]) == 2
+
+
+def test_summary_skips_links_with_trash_or_missing_group():
+    snap = mk_snap(
+        groups=[mk_group(1, "G"), mk_group(2, "!УДАЛЕНИЕ!", kind="trash")],
+        links=[
+            {"id": 1, "target_group_id": 2, "container_group_id": 1},
+            {"id": 2, "target_group_id": 1, "container_group_id": 2},
+            {"id": 3, "target_group_id": 1, "container_group_id": 99},
+            {"id": 4, "target_group_id": 99, "container_group_id": 1},
+        ],
+    )
+    plan = build_plan(snap, nothing)
+    assert plan.ops == []
+    assert plan.summary["links"] == 0
