@@ -8,6 +8,17 @@ const FLIGHT_MS = 220;
 
 const reducedMotion = () =>
   typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+// Откат оптимистичного переноса: только файлы, всё ещё лежащие там, куда их положила эта операция;
+// остальные поля берутся из текущего состояния, а не из устаревшего снимка.
+export function rollbackFiles(prev, gid, getFile) {
+  const out = [];
+  for (const f of prev) {
+    const cur = getFile(f.id);
+    if (cur && (cur.group_id ?? null) === gid) out.push({ ...cur, group_id: f.group_id ?? null });
+  }
+  return out;
+}
+
 const inRect = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 
 export function createDnd({ store, conn, selection, canvas, camera, canvasEl, listEl, sidebarEl, overlayRoot, listIds }) {
@@ -51,7 +62,11 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     const ghost = document.createElement("div");
     ghost.className = "drag-ghost";
     overlayRoot.appendChild(ghost);
-    drag = { ids: selection.ids().filter((id) => store.file(id)), ghost };
+    // источник полёта фиксируем сейчас: строка списка может быть переиспользована при обновлении
+    drag = {
+      ids: selection.ids().filter((id) => store.file(id)), ghost,
+      from: press.el.getBoundingClientRect(), clone: press.el.cloneNode(true),
+    };
     ghost.textContent = filesWord(drag.ids.length);
   }
 
@@ -93,8 +108,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     }
     const target = dropTarget(e.clientX, e.clientY);
     const ids = drag.ids;
-    const from = p.el.getBoundingClientRect();
-    const clone = p.el.cloneNode(true);
+    const { from, clone } = drag;
     cleanup();
     if (target) drop(ids, target, from, clone);
   }
@@ -148,10 +162,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     flight(clone, from, targetPoint(target));
     store.applyPatch({ upsert: { files: prev.map((f) => ({ ...f, group_id: gid })) } });
     conn.send("files.assign", { file_ids: prev.map((f) => f.id), group_id: gid }).catch((err) => {
-      const back = prev.filter((f) => {
-        const c = store.file(f.id);
-        return c && c.group_id === gid;
-      });
+      const back = rollbackFiles(prev, gid, (id) => store.file(id));
       if (back.length) store.applyPatch({ upsert: { files: back } });
       showToast("Не удалось перенести файлы: " + err.message, overlayRoot);
     });

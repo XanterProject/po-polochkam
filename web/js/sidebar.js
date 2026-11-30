@@ -109,33 +109,57 @@ export function createSidebar({ store, selection, root = document }) {
     }
   }
 
+  let total = 0;
+  function updateCounter() {
+    let t =
+      filtered.length !== total ? `${filtered.length} из ${filesWord(total)}` : filesWord(total);
+    if (selection.size()) t += ` · выбрано ${selection.size()}`;
+    counter.textContent = t;
+  }
+
+  // Фильтрация без пересборки узлов: строки переиспользуются по индексу.
   function refilter() {
-    const all = store.unsorted();
-    buildExtOptions(all);
-    filtered = filterFiles(all, search.value, extSel.value);
+    filtered = filterFiles(store.unsorted(), search.value, extSel.value);
     inner.style.height = filtered.length * ROW_H + "px";
-    for (const n of rows.values()) n.remove();
-    rows.clear();
-    counter.textContent =
-      filtered.length !== all.length ? `${filtered.length} из ${filesWord(all.length)}` : filesWord(all.length);
-    countEl.textContent = String(all.length);
+    for (const [i, n] of rows) {
+      if (i >= filtered.length) {
+        n.remove();
+        rows.delete(i);
+      }
+    }
     renderRows();
+    updateCounter();
+  }
+  // Слияние частых вызовов (ввод, патчи) в один на кадр.
+  let frame = 0;
+  const scheduleRefilter = () => {
+    if (!frame) frame = requestAnimationFrame(() => ((frame = 0), refilter()));
+  };
+  function onStore() {
+    const all = store.unsorted();
+    total = all.length;
+    countEl.textContent = String(total);
+    buildExtOptions(all); // только при изменении данных
+    scheduleRefilter();
   }
 
   store.subscribe(() => {
     if (store.version() === seenVersion) return;
     seenVersion = store.version();
-    refilter();
+    onStore();
   });
-  selection.onChange(renderRows);
+  selection.onChange(() => {
+    renderRows();
+    updateCounter();
+  });
   list.addEventListener("scroll", renderRows);
   search.addEventListener("input", () => {
     list.scrollTop = 0;
-    refilter();
+    scheduleRefilter();
   });
   extSel.addEventListener("change", () => {
     list.scrollTop = 0;
-    refilter();
+    scheduleRefilter();
   });
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(renderRows).observe(list);
 
@@ -144,6 +168,7 @@ export function createSidebar({ store, selection, root = document }) {
     toggle.setAttribute("aria-expanded", String(!c));
   });
 
+  onStore();
   refilter();
   return { ids: () => filtered.map((f) => f.id), refresh: refilter };
 }

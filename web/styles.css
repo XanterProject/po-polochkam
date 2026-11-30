@@ -140,6 +140,7 @@ button:hover { border-color: var(--accent); }
 #sidebar:not(.collapsed) #sidebar-body { transition-delay: 0s; }
 
 /* ---------- выделение и перетаскивание ---------- */
+.card { user-select: none; }
 .card-file { cursor: grab; }
 .card-file.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 25%, var(--panel)); }
 .group.drop-target { box-shadow: 0 0 0 3px var(--accent); }

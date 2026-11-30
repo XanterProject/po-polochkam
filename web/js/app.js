@@ -78,6 +78,7 @@ store.subscribe(() => {
   renderScan(store.scan());
   // файлы, исчезнувшие из store (скан), снимаются с выделения
   if (selection.size() && selection.ids().some((id) => !store.file(id))) selection.set(selection.ids().filter((id) => store.file(id)));
+  if (selection.anchor() !== null && !store.file(selection.anchor())) selection.setAnchor(null);
 });
 
 document.getElementById("theme-toggle").addEventListener("click", () => {

@@ -61,7 +61,17 @@ export function handleClick(sel, id, mods, order) {
 
 export function bindEscape(sel, doc = document) {
   doc.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") sel.clear();
+    if (e.key !== "Escape") return;
+    const t = e.target;
+    if (t && t.matches && t.matches("input, select, textarea")) {
+      // в поле: сначала очистить ввод, потом снять фокус; выделение не трогаем
+      if (t.value && t.type !== "select-one") {
+        t.value = "";
+        t.dispatchEvent(new Event("input", { bubbles: true }));
+      } else t.blur();
+      return;
+    }
+    sel.clear();
   });
 }
 
@@ -77,7 +87,10 @@ export function attachRubberBand({ el, canvas, camera, selection, doc = document
     el.appendChild(band);
     const box = el.getBoundingClientRect();
     const onMove = (ev) => {
-      const cur = { x: ev.clientX - box.left, y: ev.clientY - box.top };
+      const cur = {
+        x: Math.min(Math.max(ev.clientX - box.left, 0), box.width),
+        y: Math.min(Math.max(ev.clientY - box.top, 0), box.height),
+      };
       const x = Math.min(start.x, cur.x);
       const y = Math.min(start.y, cur.y);
       const w = Math.abs(cur.x - start.x);
