@@ -585,6 +585,38 @@ def test_removing_source_drops_only_its_unapplied_records(client, tmp_path):
         ws.__exit__(None, None, None)
 
 
+def test_source_inside_destination_normalised_and_unc(client, monkeypatch):
+    from sorter import server as server_module
+
+    unc = {"z:": "\\\\srv\\share"}
+
+    def fake_to_unc(p):
+        drive = p[:2].lower()
+        return unc[drive] + p[2:] if drive in unc else p
+
+    monkeypatch.setattr(server_module, "to_unc", fake_to_unc)
+    ws, _ = connect(client)
+    try:
+        bad = [
+            ("D:/Dest/inner", "D:\\Dest"),             # прямые слэши
+            ("d:\\DEST\\x", "D:\\Dest\\"),              # регистр и хвостовой слэш
+            ("D:\\Other\\..\\Dest\\y", "D:\\Dest"),     # ..
+            ("Z:\\dest\\sub", "\\\\srv\\share\\dest"),  # подключённый диск = та же шара
+            ("\\\\SRV\\share\\Dest", "Z:\\dest"),
+        ]
+        for i, (src, dest) in enumerate(bad):
+            ws.send_json({"type": "settings.set", "req": i, "sources": [src], "destination": dest})
+            while True:  # ответ на запрос — ack или error
+                m = ws.receive_json()
+                if m["type"] in ("ack", "error") and m.get("req") == i:
+                    break
+            assert (m["type"], m.get("message")) == ("error", "Источник не может находиться внутри папки назначения"), src
+        ws.send_json({"type": "settings.set", "req": 50, "sources": ["D:\\Destination2"], "destination": "D:\\Dest"})
+        assert recv_type(ws, "ack")["req"] == 50
+    finally:
+        ws.__exit__(None, None, None)
+
+
 def test_ws_rejects_foreign_and_missing_origin(make_client):
     from starlette.websockets import WebSocketDisconnect
 

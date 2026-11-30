@@ -56,6 +56,17 @@ def _inside(path: str, root: str) -> bool:
     return p == r or p.startswith(r.rstrip("\\") + "\\")
 
 
+def _src_in_dest(src: str, dest: str) -> bool:
+    """Источник внутри назначения (или совпадает): нормализованные пути, а подключённые
+    буквы дисков — ещё и через UNC (Z:\\x и \\\\srv\\share\\x — одна папка)."""
+    if _inside(src, dest):
+        return True
+    try:
+        return _inside(to_unc(src), to_unc(dest))
+    except Exception:  # noqa: BLE001 — не удалось разрешить: остаётся обычное сравнение
+        return False
+
+
 class Hub:
     """Состояние сервера. Основное соединение с БД используется только из потока
     event loop (обработчики коротки и синхронны, поэтому сериализованы самим loop);
@@ -291,8 +302,8 @@ class Hub:
             cur = s.get_settings()
             srcs = fields.get("sources", cur["sources"])
             dest = fields.get("destination", cur["destination"])
-            if dest and isinstance(srcs, list) and any(
-                isinstance(x, str) and _inside(x, dest) for x in srcs
+            if isinstance(dest, str) and dest and isinstance(srcs, list) and any(
+                isinstance(x, str) and _src_in_dest(x, dest) for x in srcs
             ):
                 raise ValidationError(SRC_IN_DEST)
             new = s.set_settings(**fields)
