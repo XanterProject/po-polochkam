@@ -1,0 +1,6 @@
+.venv/
+*.db
+__pycache__/
+logs/
+.superpowers/
+.pytest_cache/
