@@ -1,5 +1,7 @@
 import { connect } from "./ws.js";
 import { createStore } from "./store.js";
+import { createCamera } from "./camera.js";
+import { createCanvas } from "./canvas.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -34,7 +36,9 @@ function renderScan(scan) {
 
 const store = createStore();
 const conn = connect();
-window.__app = { store, conn };
+const camera = createCamera({ x: 0, y: 0, zoom: 1 });
+const canvas = createCanvas(document.getElementById("canvas"), store, camera, conn);
+window.__app = { store, conn, camera, canvas };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {

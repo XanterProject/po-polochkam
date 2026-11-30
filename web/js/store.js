@@ -23,6 +23,7 @@ export function createStore() {
     const filesByGroup = new Map();
     const childrenByParent = new Map();
     const usage = new Map();
+    const linksByContainer = new Map();
     for (const f of maps.files.values()) {
       const k = f.group_id ?? null;
       if (!filesByGroup.has(k)) filesByGroup.set(k, []);
@@ -34,9 +35,15 @@ export function createStore() {
       childrenByParent.get(k).push(g);
       for (const t of g.tags || []) usage.set(t, (usage.get(t) || 0) + 1);
     }
+    for (const l of maps.links.values()) {
+      if (!linksByContainer.has(l.container_group_id)) linksByContainer.set(l.container_group_id, []);
+      linksByContainer.get(l.container_group_id).push(l);
+    }
+    const targetName = (l) => (maps.groups.get(l.target_group_id) || { name: "" }).name;
     for (const arr of filesByGroup.values()) arr.sort(byName);
     for (const arr of childrenByParent.values()) arr.sort(byName);
-    return (cache = { filesByGroup, childrenByParent, usage });
+    for (const arr of linksByContainer.values()) arr.sort((a, b) => collator.compare(targetName(a), targetName(b)));
+    return (cache = { filesByGroup, childrenByParent, usage, linksByContainer });
   };
   const fill = (m, arr) => {
     m.clear();
@@ -78,6 +85,7 @@ export function createStore() {
     unsorted: () => idx().filesByGroup.get(null) || [],
     childGroups: (id) => idx().childrenByParent.get(id ?? null) || [],
     groupFiles: (id) => idx().filesByGroup.get(id) || [],
+    groupLinks: (id) => idx().linksByContainer.get(id) || [],
     groupTags(id) {
       const g = maps.groups.get(id);
       return ((g && g.tags) || []).map((t) => maps.tags.get(t)).filter(Boolean).sort(byName);

@@ -62,3 +62,15 @@ test("tagUsage counts groups", () => {
   assertEq(s.childGroups(null).map((g) => g.name), ["A", "B"]);
   assertEq(s.childGroups(1).map((g) => g.name), ["C"]);
 });
+
+test("groupLinks sorted by target name", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    groups: [group(1, "G"), group(2, "Цель10"), group(3, "цель2")],
+    links: [{ id: 1, target_group_id: 2, container_group_id: 1 }, { id: 2, target_group_id: 3, container_group_id: 1 },
+      { id: 3, target_group_id: 1, container_group_id: 2 }],
+  }));
+  assertEq(s.groupLinks(1).map((l) => l.id), [2, 1]);
+  assertEq(s.groupLinks(2).map((l) => l.id), [3]);
+  assertEq(s.groupLinks(3), []);
+});

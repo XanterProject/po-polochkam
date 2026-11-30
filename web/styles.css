@@ -72,3 +72,46 @@ button:hover { border-color: var(--accent); }
   position: fixed; left: 50%; top: 12px; transform: translateX(-50%); z-index: 1000;
   padding: 8px 16px; border-radius: 6px; background: var(--danger); color: #fff;
 }
+
+/* ---------- полотно ---------- */
+#canvas { cursor: default; user-select: none; touch-action: none; }
+#canvas.grabbing { cursor: grabbing; }
+.world { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+.world > div { position: absolute; }
+.group {
+  --gc: var(--accent);
+  border: 2px solid var(--gc); border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 88%, var(--gc));
+  transition: height var(--t-med) var(--ease);
+  overflow: hidden;
+}
+.group.fresh, .world > .fresh { transition: none; }
+.group.trash { --gc: var(--danger); }
+.group-header {
+  display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px;
+  background: var(--gc); color: #fff; font-weight: 600; cursor: pointer;
+}
+.group.top > .group-header { cursor: grab; }
+.group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-count { font-weight: 400; opacity: .85; font-size: 12px; }
+.chevron { width: 12px; text-align: center; }
+.tags-slot:empty { display: none; }
+.group.lod { border-width: calc(2px / var(--z)); overflow: visible; }
+.group.lod > .group-header {
+  height: auto; min-height: 30px; padding: 4px 8px; font-size: calc(12px / var(--z));
+  background: transparent; color: var(--text);
+}
+.group.lod .chevron { display: none; }
+.group.lod .group-count { font-size: inherit; }
+.card {
+  display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 5px;
+  font-size: 12px; white-space: nowrap; overflow: hidden; z-index: 50;
+}
+.card-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ext-badge {
+  flex: none; font-size: 10px; padding: 0 4px; border-radius: 3px;
+  background: var(--border); color: var(--muted);
+}
+.card-link { border-style: dashed; color: var(--accent); }
+.link-arrow { flex: none; }
