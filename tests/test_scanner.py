@@ -158,3 +158,48 @@ def test_progress_every_500(tmp_tree, conn):
     calls = []
     scan(conn, [tmp_tree["src"]], None, progress=calls.append)
     assert calls == [500, 1000]  # 1001 + a.txt + b.txt = 1003 файла
+
+
+def test_destination_equal_to_source(tmp_path, conn):
+    d = str(tmp_path / "D")
+    write(os.path.join(d, "G", "x.txt"))
+    write(os.path.join(d, UNSORTED, "y.txt"))
+    r = scan(conn, [d], d)
+    rows = files(conn)
+    assert [f["name"] for f in rows] == ["y.txt"] and len(r.added) == 1
+    assert rows[0]["rel_path"] == "y.txt"
+    assert rows[0]["source_root"] == os.path.join(d, UNSORTED)
+
+
+def test_failed_write_rolls_back(tmp_tree, conn):
+    scan(conn, [tmp_tree["src"]], None)
+    before = files(conn)
+    write(os.path.join(tmp_tree["src"], "a.txt"), "changed size")   # updated
+    os.remove(os.path.join(tmp_tree["src"], "sub", "b.txt"))         # removed
+    write(os.path.join(tmp_tree["src"], "new.txt"), "n")             # insert -> boom
+    conn.execute("CREATE TRIGGER boom BEFORE INSERT ON files "
+                 "BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    conn.commit()
+    with pytest.raises(Exception, match="boom"):
+        scan(conn, [tmp_tree["src"]], None)
+    assert not conn.in_transaction
+    assert files(conn) == before
+
+
+def test_deleted_subfolder_removes_records(tmp_tree, conn):
+    import shutil
+    scan(conn, [tmp_tree["src"]], None)
+    bid = conn.execute("SELECT id FROM files WHERE name='b.txt'").fetchone()[0]
+    shutil.rmtree(os.path.join(tmp_tree["src"], "sub"))
+    r = scan(conn, [tmp_tree["src"]], None)
+    assert r.removed == [bid]
+
+
+def test_moved_subfolder_relinks(tmp_tree, conn):
+    import shutil
+    scan(conn, [tmp_tree["src"]], None)
+    bid = conn.execute("SELECT id FROM files WHERE name='b.txt'").fetchone()[0]
+    shutil.move(os.path.join(tmp_tree["src"], "sub"), os.path.join(tmp_tree["src"], "moved"))
+    r = scan(conn, [tmp_tree["src"]], None)
+    assert r.relinked == [bid] and r.removed == [] and r.added == []
+    assert conn.execute("SELECT rel_path FROM files WHERE id=?", (bid,)).fetchone()[0] == r"moved\b.txt"

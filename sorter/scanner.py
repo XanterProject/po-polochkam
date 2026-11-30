@@ -42,6 +42,13 @@ class _Walker:
                 with os.scandir(d) as it:
                     entries = list(it)
             except OSError as e:
+                gone = isinstance(e, (FileNotFoundError, NotADirectoryError))
+                if gone and d != root:
+                    # папку удалили/переименовали — обычная сверка (пропажа/перепривязка)
+                    log.info("Папка исчезла %s", d)
+                    continue
+                # недоступна (права, сеть) или пропал весь корень (возможно,
+                # не примонтирована шара) — записи под ней не трогаем
                 log.warning("Не удалось прочитать папку %s: %s", d, e)
                 self.failed_dirs.append(_key(d))
                 continue
@@ -82,6 +89,8 @@ def scan(conn, sources: list[str], destination: str | None,
         return dest_key is not None and _key(p) == dest_key
 
     for src in sources:
+        if skip_dest(src):
+            continue  # источник совпадает с назначением: только через «Не распределённое»
         for path, size, mtime in w.walk(src, skip_dest):
             k = _key(path)
             found.setdefault(k, (path, size, mtime))
@@ -97,55 +106,55 @@ def scan(conn, sources: list[str], destination: str | None,
                 candidates.setdefault(k, (path, unsorted_root, size, mtime))
 
     result = ScanResult()
-    known = {_key(r["path"]): r for r in conn.execute("SELECT * FROM files")}
+    with conn:  # одна транзакция: при ошибке откат, БД не меняется
+        known = {_key(r["path"]): r for r in conn.execute("SELECT * FROM files")}
 
-    missing = []
-    for k, row in known.items():
-        if k in found:
-            _, size, mtime = found[k]
-            if row["size"] != size or row["mtime_ns"] != mtime:
-                conn.execute("UPDATE files SET size=?, mtime_ns=? WHERE id=?",
-                             (size, mtime, row["id"]))
-                result.updated.append(row["id"])
-        elif not any(_is_under(k, fd) for fd in w.failed_dirs):
-            # папка не читалась (сеть недоступна) — запись не трогаем
-            missing.append(row)
+        missing = []
+        for k, row in known.items():
+            if k in found:
+                _, size, mtime = found[k]
+                if row["size"] != size or row["mtime_ns"] != mtime:
+                    conn.execute("UPDATE files SET size=?, mtime_ns=? WHERE id=?",
+                                 (size, mtime, row["id"]))
+                    result.updated.append(row["id"])
+            elif not any(_is_under(k, fd) for fd in w.failed_dirs):
+                # папка не читалась (сеть недоступна) — запись не трогаем
+                missing.append(row)
 
-    new = {k: v for k, v in candidates.items() if k not in known}
+        new = {k: v for k, v in candidates.items() if k not in known}
 
-    by_sig_new, by_sig_missing = {}, {}
-    for k, v in new.items():
-        by_sig_new.setdefault((v[2], v[3]), []).append(v)
-    for row in missing:
-        by_sig_missing.setdefault((row["size"], row["mtime_ns"]), []).append(row)
+        by_sig_new, by_sig_missing = {}, {}
+        for k, v in new.items():
+            by_sig_new.setdefault((v[2], v[3]), []).append(v)
+        for row in missing:
+            by_sig_missing.setdefault((row["size"], row["mtime_ns"]), []).append(row)
 
-    relinked_ids, used_new = set(), set()
-    for sig, rows in by_sig_missing.items():
-        cand = by_sig_new.get(sig, [])
-        if len(rows) == 1 and len(cand) == 1:
-            path, root, _, _ = cand[0]
+        relinked_ids, used_new = set(), set()
+        for sig, rows in by_sig_missing.items():
+            cand = by_sig_new.get(sig, [])
+            if len(rows) == 1 and len(cand) == 1:
+                path, root, _, _ = cand[0]
+                name, ext = _split(path)
+                conn.execute(
+                    "UPDATE files SET path=?, source_root=?, rel_path=?, name=?, ext=? WHERE id=?",
+                    (path, root, ntpath.relpath(path, root), name, ext, rows[0]["id"]))
+                result.relinked.append(rows[0]["id"])
+                relinked_ids.add(rows[0]["id"])
+                used_new.add(_key(path))
+
+        for row in missing:
+            if row["id"] not in relinked_ids:
+                conn.execute("DELETE FROM files WHERE id=?", (row["id"],))  # file_tags — CASCADE
+                result.removed.append(row["id"])
+
+        for k, (path, root, size, mtime) in new.items():
+            if k in used_new:
+                continue
             name, ext = _split(path)
-            conn.execute(
-                "UPDATE files SET path=?, source_root=?, rel_path=?, name=?, ext=? WHERE id=?",
-                (path, root, ntpath.relpath(path, root), name, ext, rows[0]["id"]))
-            result.relinked.append(rows[0]["id"])
-            relinked_ids.add(rows[0]["id"])
-            used_new.add(_key(path))
+            cur = conn.execute(
+                "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (path, root, ntpath.relpath(path, root), name, ext, size, mtime))
+            result.added.append(cur.lastrowid)
 
-    for row in missing:
-        if row["id"] not in relinked_ids:
-            conn.execute("DELETE FROM files WHERE id=?", (row["id"],))  # file_tags — CASCADE
-            result.removed.append(row["id"])
-
-    for k, (path, root, size, mtime) in new.items():
-        if k in used_new:
-            continue
-        name, ext = _split(path)
-        cur = conn.execute(
-            "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (path, root, ntpath.relpath(path, root), name, ext, size, mtime))
-        result.added.append(cur.lastrowid)
-
-    conn.commit()
-    return result
+        return result
