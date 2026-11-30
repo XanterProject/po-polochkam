@@ -1,0 +1,200 @@
+"""Выполнение плана применения через журнал (write-ahead) с возобновлением после сбоя.
+
+Статусы операции: pending -> started (записан и закоммичен ДО действия на диске)
+-> done | failed | skipped. Операция в `started` после сбоя означает «неизвестно,
+успела ли»: при возобновлении проверяется состояние диска.
+"""
+from __future__ import annotations
+
+import errno
+import ntpath
+import os
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable, Protocol
+
+from .planner import Plan, unique_path
+
+LONG_PATH_LIMIT = 240
+
+
+class FsOps(Protocol):
+    def move(self, src: str, dst: str) -> None: ...
+    def create_shortcut(self, lnk: str, target: str) -> None: ...
+    def rmdir(self, path: str) -> bool: ...
+    def exists(self, path: str) -> bool: ...
+
+
+def _long(path: str) -> str:
+    """Префикс длинных путей — только для вызова ОС (в БД/журнале пути обычные)."""
+    if len(path) <= LONG_PATH_LIMIT or path.startswith("\\\\?\\"):
+        return path
+    p = ntpath.normpath(path)
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + ntpath.abspath(p)
+
+
+class RealFs:
+    def move(self, src: str, dst: str) -> None:
+        # os.rename на Windows не перезаписывает существующий файл.
+        os.makedirs(_long(ntpath.dirname(dst)), exist_ok=True)
+        os.rename(_long(src), _long(dst))
+
+    def create_shortcut(self, lnk: str, target: str) -> None:
+        from . import shell  # ленивый импорт: модуль Windows-действий
+
+        os.makedirs(_long(ntpath.dirname(lnk)), exist_ok=True)
+        shell.create_shortcut(lnk, target)
+
+    def rmdir(self, path: str) -> bool:
+        """Удаляет только пустую папку. Непустая/отсутствует -> False, без ошибки."""
+        p = _long(path)
+        try:
+            os.rmdir(p)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            if e.errno in (errno.ENOTEMPTY, errno.EEXIST) or getattr(e, "winerror", None) == 145:
+                return False
+            try:  # Windows иногда отвечает «доступ запрещён» на непустую папку
+                if os.path.isdir(p) and os.listdir(p):
+                    return False
+            except OSError:
+                pass
+            raise
+
+    def exists(self, path: str) -> bool:
+        return os.path.exists(_long(path))
+
+
+@dataclass
+class ApplyResult:
+    done: int
+    failed: list[dict] = field(default_factory=list)
+    removed_dirs: list[str] = field(default_factory=list)
+
+
+def start_run(conn, plan: Plan) -> int:
+    """Пишет весь план в журнал (все ops — pending) до какого-либо действия на диске."""
+    cur = conn.execute("INSERT INTO apply_runs(started_at, status) VALUES (?, 'running')",
+                       (datetime.now().isoformat(timespec="seconds"),))
+    run_id = cur.lastrowid
+    conn.executemany(
+        "INSERT INTO apply_ops(run_id, seq, kind, src, dst, file_id, status)"
+        " VALUES (?,?,?,?,?,?,'pending')",
+        [(run_id, i, op.kind, op.src, op.dst, op.file_id) for i, op in enumerate(plan.ops)])
+    conn.commit()
+    return run_id
+
+
+def pending_run(conn) -> tuple[int, int] | None:
+    """(run_id, сколько операций осталось) для незавершённого запуска."""
+    r = conn.execute("SELECT id FROM apply_runs WHERE status='running' ORDER BY id DESC LIMIT 1"
+                     ).fetchone()
+    if r is None:
+        return None
+    left = conn.execute(
+        "SELECT COUNT(*) FROM apply_ops WHERE run_id=? AND status IN ('pending','started')",
+        (r[0],)).fetchone()[0]
+    return r[0], left
+
+
+def _default_log_dir(conn) -> str | None:
+    for r in conn.execute("PRAGMA database_list"):
+        if r[1] == "main" and r[2]:
+            return os.path.join(os.path.dirname(os.path.abspath(r[2])), "logs")
+    return None
+
+
+def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None] | None = None,
+            log_dir: str | None = None) -> ApplyResult:
+    """Выполняет оставшиеся операции запуска по seq. Возобновляемо: done/failed не повторяются.
+
+    Любое Exception в операции -> failed и продолжаем; KeyboardInterrupt/SystemExit
+    пробрасываются, операция остаётся `started` (разберёмся при возобновлении).
+    """
+    log_dir = log_dir or _default_log_dir(conn)
+    log_file = None
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = open(os.path.join(log_dir, f"apply-{run_id}.log"), "a", encoding="utf-8")
+
+    def log(src, dst, outcome):
+        if log_file:
+            log_file.write(f"{src if src is not None else '<rmdir>'} -> {dst} | {outcome}\n")
+            log_file.flush()
+
+    total = conn.execute("SELECT COUNT(*) FROM apply_ops WHERE run_id=?", (run_id,)).fetchone()[0]
+    processed = total - conn.execute(
+        "SELECT COUNT(*) FROM apply_ops WHERE run_id=? AND status IN ('pending','started')",
+        (run_id,)).fetchone()[0]
+    try:
+        todo = conn.execute(
+            "SELECT seq, kind, src, dst, file_id, status FROM apply_ops"
+            " WHERE run_id=? AND status IN ('pending','started') ORDER BY seq", (run_id,)
+        ).fetchall()
+        for op in todo:
+            seq, kind, src, dst = op["seq"], op["kind"], op["src"], op["dst"]
+            was_started = op["status"] == "started"
+
+            def finish(status, error=None, files_update=None):
+                conn.execute("UPDATE apply_ops SET status=?, error=?, dst=? "
+                             "WHERE run_id=? AND seq=?", (status, error, dst, run_id, seq))
+                if files_update:
+                    conn.execute("UPDATE files SET path=?, name=? WHERE id=?", files_update)
+                conn.commit()
+
+            try:
+                if kind == "move":
+                    if was_started and not fs.exists(src) and fs.exists(dst):
+                        pass  # переименование успело, журнал — нет
+                    elif not fs.exists(src):
+                        raise FileNotFoundError("файл исчез")
+                    else:
+                        if fs.exists(dst):
+                            dst = unique_path(dst, fs.exists)
+                        conn.execute("UPDATE apply_ops SET status='started', dst=? "
+                                     "WHERE run_id=? AND seq=?", (dst, run_id, seq))
+                        conn.commit()
+                        fs.move(src, dst)
+                    finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
+                elif kind == "shortcut":
+                    if fs.exists(dst) and not was_started:
+                        dst = unique_path(dst, fs.exists)
+                    conn.execute("UPDATE apply_ops SET status='started', dst=? "
+                                 "WHERE run_id=? AND seq=?", (dst, run_id, seq))
+                    conn.commit()
+                    fs.create_shortcut(dst, src)
+                    finish("done")
+                elif kind == "rmdir":
+                    finish("done" if fs.rmdir(dst) else "skipped")
+                else:
+                    raise ValueError(f"неизвестная операция: {kind}")
+                log(src, dst, "OK")
+            except Exception as e:  # noqa: BLE001 — по контракту любая ошибка = failed
+                msg = str(e) or type(e).__name__
+                conn.rollback()
+                finish("failed", error=msg)
+                log(src, dst, f"ERROR: {msg}")
+            processed += 1
+            if on_progress:
+                on_progress(processed, total)
+        conn.execute("UPDATE apply_runs SET status='finished' WHERE id=?", (run_id,))
+        conn.commit()
+    finally:
+        if log_file:
+            log_file.close()
+    return _result(conn, run_id)
+
+
+def _result(conn, run_id: int) -> ApplyResult:
+    rows = conn.execute("SELECT kind, src, dst, status, error FROM apply_ops "
+                        "WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
+    return ApplyResult(
+        done=sum(1 for r in rows if r["status"] == "done"),
+        failed=[{"src": r["src"], "dst": r["dst"], "error": r["error"]}
+                for r in rows if r["status"] == "failed"],
+        removed_dirs=[r["dst"] for r in rows if r["kind"] == "rmdir" and r["status"] == "done"],
+    )
