@@ -31,6 +31,12 @@ def _key(name: str) -> str:
     return name.casefold()
 
 
+UNSORTED_NAME = "Не распределённое"
+# служебные папки в корне назначения: пользовательская группа с таким именем
+# смешала бы свои файлы с корзиной или нераспределёнными
+_SERVICE_TOP_LEVEL = {_key(TRASH_NAME), _key(UNSORTED_NAME)}
+
+
 class State:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -138,6 +144,9 @@ class State:
             raise ValidationError("Название группы не может оканчиваться точкой или пробелом")
         if name.split(".")[0].strip().upper() in _RESERVED:
             raise ValidationError(f"Название «{name}» зарезервировано Windows")
+        if parent_id is None and _key(name) in _SERVICE_TOP_LEVEL:
+            raise ValidationError(
+                f"Название «{name}» зарезервировано: так называется служебная папка назначения")
         for r in self.conn.execute(
             "SELECT id, name FROM groups WHERE parent_id IS ?", (parent_id,)
         ):
@@ -201,6 +210,9 @@ class State:
             for r in self.conn.execute("SELECT name FROM groups WHERE parent_id IS ? AND id<>?", (parent, id))
         }
         for r in self.conn.execute("SELECT name FROM groups WHERE parent_id=?", (id,)):
+            if parent is None and _key(r["name"]) in _SERVICE_TOP_LEVEL:
+                raise ValidationError(
+                    f"Нельзя расформировать: название «{r['name']}» зарезервировано на верхнем уровне")
             if _key(r["name"]) in taken:
                 raise ValidationError(
                     f"Нельзя расформировать: на уровне выше уже есть группа «{r['name']}»"

@@ -257,3 +257,25 @@ def test_settings_set_and_persist(state):
         state.set_settings(bogus=1)
     with pytest.raises(ValidationError):
         state.set_settings(scan_interval_min=0)
+
+
+# ---------- финальное ревью: служебные имена верхнего уровня ----------
+
+
+@pytest.mark.parametrize("name", ["Не распределённое", "не распределённое", "НЕ РАСПРЕДЕЛЁННОЕ",
+                                  "!удаление!"])
+def test_reserved_top_level_names(state, name):
+    with pytest.raises(ValidationError, match="зарезервировано"):
+        state.create_group(name)
+    g = state.create_group("Обычная")
+    with pytest.raises(ValidationError, match="зарезервировано"):
+        state.update_group(g["id"], name=name)
+    # во вложенных группах такие имена допустимы
+    sub = state.create_group(name, parent_id=g["id"])
+    assert sub["name"] == name
+    # подгруппу с таким именем нельзя вынести наверх
+    with pytest.raises(ValidationError, match="зарезервировано"):
+        state.update_group(sub["id"], parent_id=None)
+    # и расформирование родителя не выносит её наверх
+    with pytest.raises(ValidationError, match="зарезервировано"):
+        state.disband_group(g["id"])
