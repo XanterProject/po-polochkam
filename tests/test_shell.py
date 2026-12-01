@@ -151,3 +151,47 @@ def test_pick_folder_error_propagates(fake_tk, monkeypatch):
     monkeypatch.setattr(fake_tk, "askdirectory", boom)
     with pytest.raises(RuntimeError, match="dialog failed"):
         shell.pick_folder(None)
+
+
+def test_stat_info_file_and_dir(tmp_path):
+    from sorter import shell
+
+    f = tmp_path / "Отчёт.TXT"
+    f.write_text("abc", encoding="utf-8")
+    d = tmp_path / "папка"
+    d.mkdir()
+    info = shell.stat_info(str(f))
+    assert info["name"] == "Отчёт.TXT" and info["kind"] == "file" and info["ext"] == ".txt"
+    assert info["size"] == 3 and info["path"] == str(f)
+    assert info["mtime"] >= "2000" and isinstance(info["attrs"], list)
+    di = shell.stat_info(str(d))
+    assert di["kind"] == "dir" and di["size"] is None and di["ext"] == ""
+    with pytest.raises(FileNotFoundError):
+        shell.stat_info(str(tmp_path / "нет"))
+
+
+def test_stat_info_attrs(tmp_path):
+    import subprocess
+
+    from sorter import shell
+
+    f = tmp_path / "h.txt"
+    f.write_text("x", encoding="utf-8")
+    subprocess.run(["attrib", "+h", "+r", str(f)], check=True)
+    try:
+        assert {"hidden", "readonly"} <= set(shell.stat_info(str(f))["attrs"])
+    finally:
+        subprocess.run(["attrib", "-h", "-r", str(f)], check=True)
+
+
+def test_dir_size_counts_and_cancel(tmp_path):
+    from sorter import shell
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "x.bin").write_bytes(b"12345")
+    (tmp_path / "a" / "y.bin").write_bytes(b"123")
+    (tmp_path / "a" / "b" / "z.bin").write_bytes(b"1")
+    assert shell.dir_size(str(tmp_path)) == (9, 3, 2)
+    assert shell.dir_size(str(tmp_path), lambda: True) is None
+    with pytest.raises(FileNotFoundError):
+        shell.dir_size(str(tmp_path / "нет"))

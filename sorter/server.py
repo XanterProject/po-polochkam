@@ -7,6 +7,7 @@ import logging
 import ntpath
 import os
 import sqlite3
+import threading
 import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -83,6 +84,10 @@ class Hub:
         self.scanned = 0
         self.applying = False
         self.scan_event: asyncio.Event | None = None
+        # tree.expand, скан и применение пишут в БД со своих соединений — по одному
+        self.db_lock = asyncio.Lock()
+        self.dirsize_jobs: dict = {}  # ws -> (Event отмены, task)
+        self.app = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # ---------- рассылка ----------
@@ -136,7 +141,8 @@ class Hub:
         result = None
         failure = None
         try:
-            result = await asyncio.to_thread(work)
+            async with self.db_lock:
+                result = await asyncio.to_thread(work)
         except Exception as e:  # noqa: BLE001
             log.exception("Сканирование не удалось")
             failure = f"Ошибка сканирования: {e}"
@@ -205,7 +211,8 @@ class Hub:
 
         result, error = None, None
         try:
-            result = await asyncio.to_thread(work)
+            async with self.db_lock:
+                result = await asyncio.to_thread(work)
         except Exception as e:  # noqa: BLE001
             log.exception("Применение не удалось")
             error = f"Ошибка применения: {e}"
@@ -224,6 +231,59 @@ class Hub:
             msg["error"] = error
         await self.broadcast(msg)
         await self.broadcast(self.snapshot_msg())
+
+    # ---------- дерево и свойства ----------
+
+    async def _expand(self, file_id, req, err, ack) -> None:
+        if self.conn.execute("SELECT 1 FROM files WHERE id=?", (file_id,)).fetchone() is None:
+            return await err("Файл не найден")
+
+        def work():
+            conn = db.connect(self.db_path)
+            try:
+                return scanner.expand(conn, file_id)
+            finally:
+                conn.close()
+
+        async with self.db_lock:  # ждёт, если идёт скан
+            if self.applying:
+                return await err(BUSY_APPLY)
+            try:
+                ids = await asyncio.to_thread(work)
+            except (ValueError, OSError) as e:
+                return await err(str(e))
+        await ack()
+        await self.broadcast(self._patch({"files": self.state.file_dicts(list(ids) + [file_id])}))
+
+    def _start_dirsize(self, ws, req, path: str) -> None:
+        """Новый запрос того же клиента отменяет прежний обход; отменённый ничего не шлёт."""
+        self.cancel_dirsize(ws)
+        cancel = threading.Event()
+
+        async def job():
+            try:
+                res = await asyncio.to_thread(shell_module.dir_size, path, cancel.is_set)
+            except OSError as e:
+                if not cancel.is_set():
+                    text = "Файл не найден" if isinstance(e, FileNotFoundError) \
+                        else f"Не удалось посчитать размер: {e.strerror or e}"
+                    await self.send(ws, {"type": "error", "req": req, "message": text})
+                return
+            finally:
+                cur = self.dirsize_jobs.get(ws)
+                if cur is not None and cur[0] is cancel:
+                    del self.dirsize_jobs[ws]
+            if res is None or cancel.is_set():
+                return
+            size, files, dirs = res
+            await self.send(ws, {"type": "dirsize", "req": req, "size": size, "files": files, "dirs": dirs})
+
+        self.dirsize_jobs[ws] = (cancel, asyncio.ensure_future(job()))
+
+    def cancel_dirsize(self, ws) -> None:
+        job = self.dirsize_jobs.pop(ws, None)
+        if job:
+            job[0].set()
 
     # ---------- патчи ----------
 
@@ -273,7 +333,9 @@ class Hub:
             return P(p["upsert"], p["remove"])
         if t in ("files.assign", "files.trash"):
             gid = s.trash_group_id() if t == "files.trash" else m.get("group_id")
-            return P({"files": s.assign_files(m["file_ids"], gid)})
+            if t == "files.trash":
+                return P({"files": s.assign_files(m["file_ids"], gid)})
+            return P({"files": s.assign_files(m["file_ids"], gid, m.get("x"), m.get("y"))})
         if t == "tag.create":
             return P({"tags": [s.create_tag(m["name"])]})
         if t == "tag.update":
@@ -344,6 +406,31 @@ class Hub:
                 except Exception as e:  # noqa: BLE001
                     return await err(f"Не удалось выполнить действие: {e}")
                 return await ack()
+            if t == "shell.stat":
+                path = self._file_path(m["file_id"])
+                try:
+                    info = await asyncio.to_thread(shell_module.stat_info, path)
+                except FileNotFoundError:
+                    return await err("Файл не найден")
+                except OSError as e:
+                    return await err(f"Не удалось получить свойства: {e.strerror or e}")
+                return await self.send(ws, {"type": "stat", "req": req, **info})
+            if t == "shell.dirsize":
+                path = self._file_path(m["file_id"])
+                self._start_dirsize(ws, req, path)
+                return
+            if t == "tree.expand":
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                return await self._expand(m["file_id"], req, err, ack)
+            if t == "app.shutdown":
+                if self.applying:
+                    return await err(BUSY_APPLY)
+                await ack()
+                fn = getattr(self.app.state, "request_shutdown", None) if self.app else None
+                if fn is not None:
+                    fn()
+                return
             if t == "shell.pick_folder":
                 try:
                     path = await asyncio.to_thread(self.shell.pick_folder, m.get("initial"))
@@ -441,6 +528,8 @@ def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bo
 
     app = FastAPI(lifespan=lifespan)
     app.state.hub = hub
+    app.state.request_shutdown = None  # main.py ставит вызов, останавливающий uvicorn
+    hub.app = app
 
     @app.get("/health")
     def health():
@@ -472,6 +561,7 @@ def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bo
             log.exception("WebSocket закрыт из-за ошибки")
         finally:
             hub.clients.discard(ws)
+            hub.cancel_dirsize(ws)
 
     if os.path.isdir(web_dir):
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")

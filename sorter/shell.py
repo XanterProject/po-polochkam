@@ -3,9 +3,13 @@
 Все функции бросают исключение при ошибке; молча ничего не глотается.
 """
 import contextlib
+import datetime
 import os
+import stat as stat_module
 import subprocess
 import threading
+
+from .applier import _long
 
 
 def _require_exists(path: str) -> str:
@@ -118,3 +122,56 @@ def pick_folder(initial: str | None = None) -> str | None:
     if "error" in result:
         raise result["error"]
     return result.get("path")
+
+
+_ATTRS = (("readonly", "FILE_ATTRIBUTE_READONLY"), ("hidden", "FILE_ATTRIBUTE_HIDDEN"),
+          ("system", "FILE_ATTRIBUTE_SYSTEM"), ("archive", "FILE_ATTRIBUTE_ARCHIVE"))
+
+
+def _iso(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+
+
+def stat_info(path: str) -> dict:
+    """Свойства для панели: вид, расширение, размер (None у папок), даты ISO, атрибуты Windows."""
+    st = os.stat(_long(path))  # FileNotFoundError, если нет
+    is_dir = stat_module.S_ISDIR(st.st_mode)
+    bits = getattr(st, "st_file_attributes", 0)
+    return {
+        "name": os.path.basename(os.path.normpath(path)) or path,
+        "path": path,
+        "kind": "dir" if is_dir else "file",
+        "ext": "" if is_dir else os.path.splitext(path)[1].lower(),
+        "size": None if is_dir else st.st_size,
+        "ctime": _iso(st.st_ctime), "mtime": _iso(st.st_mtime), "atime": _iso(st.st_atime),
+        "attrs": [name for name, const in _ATTRS if bits & getattr(stat_module, const, 0)],
+    }
+
+
+def dir_size(path: str, cancelled=lambda: False):
+    """Обход папки: (размер, файлов, папок) или None, если отменили. Ссылки не раскрываются;
+    нечитаемые подпапки пропускаются (ошибка корня пробрасывается)."""
+    size = files = dirs = 0
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        if cancelled():
+            return None
+        try:
+            with os.scandir(_long(d)) as it:
+                for e in it:
+                    if cancelled():
+                        return None
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            dirs += 1
+                            stack.append(os.path.join(d, e.name))
+                        else:
+                            files += 1
+                            size += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            if d == path:
+                raise
+    return size, files, dirs

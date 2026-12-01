@@ -773,3 +773,220 @@ def test_apply_progress_broadcast_and_throttled(make_client, monkeypatch, tmp_pa
             assert prog[-1] == {"type": "apply_progress", "done": 200, "total": 200}
         finally:
             ws.__exit__(None, None, None)
+
+
+# ---------- итерация 2: дерево, свойства, выключение ----------
+
+import shutil
+import time
+
+from sorter import shell as real_shell
+
+
+def _tree_setup(c, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    (src / "Папка").mkdir(parents=True)
+    dest.mkdir()
+    (src / "Папка" / "in.txt").write_text("abc", encoding="utf-8")
+    hub = c.app.state.hub
+    hub.state.set_settings(sources=[str(src)], destination=str(dest))
+    scanner.scan(hub.conn, [str(src)], str(dest))
+    folder = next(f for f in hub.state.file_dicts() if f["kind"] == "dir")
+    return src, hub, folder
+
+
+def test_tree_expand_patches_children_and_parent(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        assert not folder["loaded"]
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "tree.expand", "req": 7, "file_id": folder["id"]})
+            assert recv_type(ws, "ack")["req"] == 7
+            files = recv_type(ws, "patch")["upsert"]["files"]
+            kids = [f for f in files if f["parent_id"] == folder["id"]]
+            assert [k["path"] for k in kids] == [str(src / "Папка" / "in.txt")]
+            parent = next(f for f in files if f["id"] == folder["id"])
+            assert parent["loaded"] is True
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_tree_expand_errors_with_req(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "tree.expand", "req": 1, "file_id": 99999})
+            assert recv_type(ws, "error")["req"] == 1
+            shutil.rmtree(src / "Папка")
+            ws.send_json({"type": "tree.expand", "req": 2, "file_id": folder["id"]})
+            e = recv_type(ws, "error")
+            assert e["req"] == 2 and "папк" in e["message"].lower()
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_tree_expand_refused_while_applying(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            hub.applying = True
+            ws.send_json({"type": "tree.expand", "req": 3, "file_id": folder["id"]})
+            e = recv_type(ws, "error")
+            assert e["req"] == 3 and e["message"] == "Идёт применение"
+        finally:
+            hub.applying = False
+            ws.__exit__(None, None, None)
+
+
+def test_tree_expand_waits_for_running_scan(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    real = scanner.scan
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(10)
+        return scanner.ScanResult()
+
+    with make_client(start_scanner=True) as c:
+        monkeypatch.setattr(scanner, "scan", slow)
+        ws, _ = connect(c)
+        try:
+            assert started.wait(10)
+            src, dest = tmp_path / "src", tmp_path / "dest"
+            (src / "П").mkdir(parents=True)
+            dest.mkdir()
+            hub = c.app.state.hub
+            hub.state.set_settings(sources=[str(src)], destination=str(dest))
+            real(hub.conn, [str(src)], str(dest))
+            fid = next(f["id"] for f in hub.state.file_dicts() if f["kind"] == "dir")
+            ws.send_json({"type": "tree.expand", "req": 4, "file_id": fid})
+            time.sleep(0.5)
+            release.set()
+            while True:
+                m = ws.receive_json()
+                assert m["type"] != "error", m
+                if m["type"] == "ack" and m.get("req") == 4:
+                    break
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+
+
+def test_shell_stat_reply_and_missing(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "shell.stat", "req": 5, "file_id": folder["id"]})
+            m = recv_type(ws, "stat")
+            assert m["req"] == 5 and m["kind"] == "dir" and m["size"] is None
+            assert m["name"] == "Папка" and m["path"] == str(src / "Папка")
+            assert set(m) >= {"ctime", "mtime", "atime", "attrs", "ext"}
+            shutil.rmtree(src / "Папка")
+            ws.send_json({"type": "shell.stat", "req": 6, "file_id": folder["id"]})
+            e = recv_type(ws, "error")
+            assert e["req"] == 6 and e["message"] == "Файл не найден"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_shell_dirsize_reply(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "shell.dirsize", "req": 8, "file_id": folder["id"]})
+            m = recv_type(ws, "dirsize")
+            assert (m["req"], m["size"], m["files"], m["dirs"]) == (8, 3, 1, 0)
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_shell_dirsize_new_request_cancels_previous(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    seen = {}
+
+    def fake_dir_size(path, cancelled=lambda: False):
+        if not started.is_set():
+            started.set()
+            release.wait(10)
+            seen["cancelled"] = cancelled()
+            return None if cancelled() else (1, 1, 1)
+        return (3, 1, 0)
+
+    monkeypatch.setattr(real_shell, "dir_size", fake_dir_size)
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "shell.dirsize", "req": 1, "file_id": folder["id"]})
+            assert started.wait(10)
+            ws.send_json({"type": "shell.dirsize", "req": 2, "file_id": folder["id"]})
+            assert recv_type(ws, "dirsize")["req"] == 2
+            release.set()
+            time.sleep(0.3)
+            assert seen["cancelled"] is True
+            rest = _until_marker(ws, 99)
+            assert not [x for x in rest if x["type"] == "dirsize"]  # отменённый ничего не прислал
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+
+
+def test_app_shutdown_acks_then_calls_hook(make_client):
+    calls = []
+    with make_client() as c:
+        c.app.state.request_shutdown = lambda: calls.append(1)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "app.shutdown", "req": 4})
+            assert recv_type(ws, "ack")["req"] == 4
+            _until_marker(ws, 5)
+            assert calls == [1]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_app_shutdown_refused_while_applying(make_client):
+    calls = []
+    with make_client() as c:
+        c.app.state.request_shutdown = lambda: calls.append(1)
+        hub = c.app.state.hub
+        ws, _ = connect(c)
+        try:
+            hub.applying = True
+            ws.send_json({"type": "app.shutdown", "req": 4})
+            e = recv_type(ws, "error")
+            assert e["req"] == 4 and e["message"] == "Идёт применение" and calls == []
+        finally:
+            hub.applying = False
+            ws.__exit__(None, None, None)
+
+
+def test_files_assign_void_with_xy(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "files.assign", "req": 1, "file_ids": [folder["id"]],
+                          "group_id": None, "x": 120.5, "y": 40})
+            f = recv_type(ws, "patch")["upsert"]["files"][0]
+            assert (f["group_id"], f["x"], f["y"]) == (None, 120.5, 40.0)
+            ws.send_json({"type": "files.assign", "req": 2, "file_ids": [folder["id"]],
+                          "group_id": None, "x": 1})
+            assert recv_type(ws, "error")["req"] == 2
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_snapshot_has_tree_fields(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, snap = connect(c)
+        try:
+            assert {"kind", "parent_id", "loaded", "x", "y"} <= set(snap["files"][0])
+        finally:
+            ws.__exit__(None, None, None)

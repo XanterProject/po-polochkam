@@ -50,7 +50,9 @@ def main() -> int:
     app = create_app(db_path(), web_dir(), port=PORT)
     threading.Thread(target=_open_when_ready, daemon=True).start()
     try:
-        uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+        server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, log_level="warning"))
+        app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+        server.run()
     except SystemExit:
         raise
     except OSError as e:
