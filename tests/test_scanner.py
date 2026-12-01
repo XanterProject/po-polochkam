@@ -721,3 +721,147 @@ def test_long_paths_are_walked(tmp_path, conn):
     shutil.rmtree(applier._long(os.path.join(deep, "inner")))
     r = scan(conn, [deep], None)
     assert len(r.removed) == 2
+
+
+# ---------- ревью Task 2 ----------
+
+def test_destination_set_over_existing_items_is_not_read(tmp_path, conn):
+    """Назначение выбрали внутри уже раскрытой части источника: папка назначения и её
+    группы не читаются, разложенная запись самой папки и её метка не теряются."""
+    src = str(tmp_path / "src")
+    dest = os.path.join(src, "Out")
+    write(os.path.join(dest, "G", "x.txt"))
+    scan(conn, [src], None)
+    did = item_id(conn, "Out")
+    expand(conn, did)
+    gid = item_id(conn, "G")
+    expand(conn, gid)
+    xid = item_id(conn, "x.txt")
+    lab = make_group(conn, "L")
+    place(conn, did, lab)
+    tag(conn, did)
+    write(os.path.join(dest, "G", "y.txt"))
+    r = scan(conn, [src], dest)
+    assert item(conn, "y.txt") is None  # группы назначения не читаются
+    out = item(conn, "Out")
+    assert out is not None and out["id"] == did and out["group_id"] == lab
+    assert conn.execute("SELECT COUNT(*) FROM file_tags WHERE file_id=?", (did,)).fetchone()[0] == 1
+    assert sorted(r.removed) == sorted([gid, xid])  # неразложенное внутри назначения снято
+    r2 = scan(conn, [src], dest)
+    assert (r2.added, r2.removed, r2.relinked, r2.updated) == ([], [], [], [])
+
+
+def test_unplaced_records_under_destination_dropped_placed_kept(tmp_path, conn):
+    src, dest = str(tmp_path / "src"), str(tmp_path / "dest")
+    write(os.path.join(src, "a.txt"))
+    write(os.path.join(dest, "G", "p.txt"))
+    write(os.path.join(dest, "G", "u.txt"))
+    g = make_group(conn)
+    for name, grp in (("p.txt", g), ("u.txt", None)):
+        p = os.path.join(dest, "G", name)
+        conn.execute("INSERT INTO files(path, source_root, rel_path, name, ext, group_id) VALUES (?,?,?,?,?,?)",
+                     (p, src, name, name, "txt", grp))
+    conn.commit()
+    pid, uid = item_id(conn, "p.txt"), item_id(conn, "u.txt")
+    r = scan(conn, [src], dest)
+    assert r.removed == [uid] and item(conn, "p.txt")["id"] == pid
+
+
+def test_moved_subfolder_relinks(tmp_tree, conn):
+    """Раскрытую папку переименовали: те же записи (id, метки, теги, loaded) на новых путях."""
+    src = tmp_tree["src"]
+    write(os.path.join(src, "sub", "inner", "c.txt"), "cc")
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    expand(conn, sid)
+    iid = item_id(conn, "inner")
+    expand(conn, iid)
+    bid, cid = item_id(conn, "b.txt"), item_id(conn, "c.txt")
+    g = make_group(conn)
+    place(conn, bid, g)
+    tag(conn, bid)
+    place(conn, iid, g)
+    shutil.move(os.path.join(src, "sub"), os.path.join(src, "moved"))
+    write(os.path.join(src, "moved", "inner", "late.txt"))
+    r = scan(conn, [src], None)
+    assert r.removed == [] and sid in r.relinked
+    moved = os.path.join(src, "moved")
+    s = item(conn, "sub") or conn.execute("SELECT * FROM files WHERE id=?", (sid,)).fetchone()
+    assert s["path"] == moved and s["name"] == "moved" and s["rel_path"] == "moved" and s["loaded"] == 1
+    b = conn.execute("SELECT * FROM files WHERE id=?", (bid,)).fetchone()
+    assert b["path"] == os.path.join(moved, "b.txt") and b["rel_path"] == r"moved\b.txt"
+    assert b["group_id"] == g and b["parent_id"] == sid
+    assert conn.execute("SELECT COUNT(*) FROM file_tags WHERE file_id=?", (bid,)).fetchone()[0] == 1
+    i = conn.execute("SELECT * FROM files WHERE id=?", (iid,)).fetchone()
+    assert i["path"] == os.path.join(moved, "inner") and i["loaded"] == 1 and i["group_id"] == g
+    c = conn.execute("SELECT * FROM files WHERE id=?", (cid,)).fetchone()
+    assert c["path"] == os.path.join(moved, "inner", "c.txt") and c["rel_path"] == r"moved\inner\c.txt"
+    late = item(conn, "late.txt")  # перенесённый уровень прочитан в этом же скане
+    assert r.added == [late["id"]] and late["parent_id"] == iid and late["rel_path"] == r"moved\inner\late.txt"
+    r2 = scan(conn, [src], None)
+    assert (r2.added, r2.removed, r2.relinked, r2.updated) == ([], [], [], [])
+
+
+def test_renamed_dir_without_common_children_not_relinked(tmp_tree, conn):
+    src = tmp_tree["src"]
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    expand(conn, sid)
+    bid = item_id(conn, "b.txt")
+    shutil.rmtree(os.path.join(src, "sub"))
+    write(os.path.join(src, "other", "z.txt"))
+    r = scan(conn, [src], None)
+    assert sorted(r.removed) == sorted([sid, bid]) and r.relinked == []
+    assert item(conn, "other")["loaded"] == 0 and item(conn, "z.txt") is None
+
+
+def test_renamed_dir_ambiguous_new_dirs_not_relinked(tmp_tree, conn):
+    src = tmp_tree["src"]
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    expand(conn, sid)
+    shutil.move(os.path.join(src, "sub"), os.path.join(src, "moved"))
+    write(os.path.join(src, "second", "b.txt"))
+    r = scan(conn, [src], None)
+    assert sid in r.removed and sid not in r.relinked
+
+
+def test_dir_relink_prefix_ignores_like_wildcards(tmp_tree, conn):
+    src = tmp_tree["src"]
+    write(os.path.join(src, "a%_b", "f.txt"))
+    write(os.path.join(src, "aZZb", "g.txt"))
+    scan(conn, [src], None)
+    expand_name(conn, "a%_b")
+    expand_name(conn, "aZZb")
+    g_path = item(conn, "g.txt")["path"]
+    shutil.move(os.path.join(src, "a%_b"), os.path.join(src, "renamed"))
+    r = scan(conn, [src], None)
+    assert r.removed == []
+    assert item(conn, "g.txt")["path"] == g_path
+    assert item(conn, "f.txt")["path"] == os.path.join(src, "renamed", "f.txt")
+
+
+def test_unplaced_found_record_adopts_level_parent(tmp_tree, conn):
+    src = tmp_tree["src"]
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    expand(conn, sid)
+    bid = item_id(conn, "b.txt")
+    conn.execute("UPDATE files SET parent_id=NULL WHERE id=?", (bid,))
+    conn.commit()
+    r = scan(conn, [src], None)
+    assert r.updated == [bid] and item(conn, "b.txt")["parent_id"] == sid
+
+
+def test_expand_matches_case_insensitively_and_returns_children(tmp_tree, conn):
+    src = tmp_tree["src"]
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    upper = os.path.join(src, "sub", "B.TXT")
+    conn.execute("INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns, parent_id)"
+                 " VALUES (?,?,?,?,?,?,?,NULL)", (upper, src, r"sub\B.TXT", "B.TXT", "txt", 4, 1))
+    conn.commit()
+    uid = item_id(conn, "B.TXT")
+    ids = expand(conn, sid)
+    assert ids == [uid] and len(files(conn)) == 3  # дубль не вставлен
+    assert item(conn, "B.TXT")["parent_id"] == sid

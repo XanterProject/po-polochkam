@@ -176,9 +176,49 @@ def _skip_for(dest_key: str | None) -> Callable[[str], bool]:
     return lambda p: dest_key is not None and _key(p) == dest_key
 
 
+
+
+def _placed(r) -> bool:
+    return r["group_id"] is not None or (r["x"] is not None and r["y"] is not None)
+
+
+def _anchored(r, by_id: dict, dest_key: str | None) -> bool:
+    """Запись под назначением принадлежит пользователю: она разложена, или разложен её
+    предок-папка, лежащий внутри назначения (не само назначение) — например, папка,
+    которую «Применить» перенесло в группу вместе с содержимым."""
+    if _placed(r):
+        return True
+    seen = set()
+    pid = r["parent_id"]
+    while pid is not None and pid not in seen:
+        seen.add(pid)
+        a = by_id.get(pid)
+        if a is None:
+            return False
+        ak = _key(a["path"])
+        if _placed(a) and dest_key is not None and _is_under(ak, dest_key) and ak != dest_key:
+            return True
+        pid = a["parent_id"]
+    return False
+
+
+def _replace_prefix(conn, old: str, new: str, old_rel: str, new_rel: str) -> None:
+    """Пути (и rel_path) всех записей под old переписываются на new. Сравнение по substr —
+    без LIKE, поэтому % и _ в именах не мешают."""
+    op, np_ = old + "\\", new + "\\"
+    conn.execute("UPDATE files SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
+                 (np_, len(op) + 1, len(op), op))
+    orl, nrl = old_rel + "\\", new_rel + "\\"
+    conn.execute("UPDATE files SET rel_path = ? || substr(rel_path, ?)"
+                 " WHERE substr(path, 1, ?) = ? AND substr(rel_path, 1, ?) = ?",
+                 (nrl, len(orl) + 1, len(np_), np_, len(orl), orl))
+
+
 def scan(conn, sources: list[str], destination: str | None,
          progress: Callable[[int], None] = lambda n: None) -> ScanResult:
     dest_key = _key(destination) if destination else None
+    unsorted_root = ntpath.join(destination, UNSORTED) if destination else None
+    unsorted_key = _key(unsorted_root) if unsorted_root else None
     skip = _skip_for(dest_key)
     count = 0
 
@@ -188,6 +228,11 @@ def scan(conn, sources: list[str], destination: str | None,
         if count % PROGRESS_STEP == 0:
             progress(count)
 
+    def in_dest_zone(k: str) -> bool:
+        """Под назначением, но не в «Не распределённое» — там группы программы."""
+        return (dest_key is not None and _is_under(k, dest_key)
+                and not (unsorted_key is not None and _is_under(k, unsorted_key)))
+
     # ---- какие уровни читать ----
     levels: list[_Level] = []
     for src in sources:
@@ -195,7 +240,6 @@ def scan(conn, sources: list[str], destination: str | None,
             continue  # источник совпадает с назначением: только через «Не распределённое»
         levels.append(_Level(src, src, "", None, hard_root=True))
     if destination:
-        unsorted_root = ntpath.join(destination, UNSORTED)
         levels.append(_Level(unsorted_root, unsorted_root, "", None, guard=destination))
     root_keys = {_key(lv.path) for lv in levels}
     roots_by_key = {_key(lv.path): lv.path for lv in levels}
@@ -210,47 +254,103 @@ def scan(conn, sources: list[str], destination: str | None,
             return destination
         return _anchor(path) or source_root
 
-    for row in conn.execute(
-            "SELECT id, path, source_root, rel_path FROM files WHERE kind='dir' AND loaded=1"):
-        if _key(row["source_root"]) not in root_keys:
-            continue  # источник убран из настроек — его папки не читаем
-        if _key(row["path"]) == dest_key:
+    snap = {r["id"]: r for r in conn.execute(
+        "SELECT id, path, source_root, rel_path, parent_id, group_id, x, y, kind, loaded FROM files")}
+    known_keys = {_key(r["path"]) for r in snap.values()}
+    for r in snap.values():
+        if r["kind"] != "dir" or not r["loaded"]:
             continue
-        levels.append(_Level(row["path"], row["source_root"], row["rel_path"], row["id"],
-                             guard=guard_for(row["path"], row["source_root"])))
+        k = _key(r["path"])
+        if _key(r["source_root"]) not in root_keys:
+            continue  # источник убран из настроек — его папки не читаем
+        if in_dest_zone(k) and (k == dest_key or not _anchored(r, snap, dest_key)):
+            continue  # назначение и его группы не читаем — кроме разложенных папок, перенесённых туда
+        levels.append(_Level(r["path"], r["source_root"], r["rel_path"], r["id"],
+                             guard=guard_for(r["path"], r["source_root"])))
 
     # мельче — раньше: пропажа родительского уровня подтверждает пропажу вложенного
     levels.sort(key=lambda lv: len(_key(lv.path)))
 
     found: dict[str, tuple[_Entry, _Level]] = {}
-    read_ok: set[str] = set()   # уровни, прочитанные полностью
-    gone: set[str] = set()      # уровни, чьё исчезновение подтверждено
-    failed: list[str] = []      # ключи, под которыми записи не трогаем
-    seen_levels: set[str] = set()
+    read_ok: dict[str, _Level] = {}  # уровни, прочитанные полностью
+    gone: set[str] = set()           # уровни, чьё исчезновение подтверждено
+    failed: list[str] = []           # ключи, под которыми записи не трогаем
+    level_by_key: dict[str, _Level] = {}
+
+    def read_level(lv: _Level, entries: list[_Entry] | None = None) -> None:
+        lk = _key(lv.path)
+        if any(_is_under(lk, g) for g in gone):
+            gone.add(lk)  # родитель исчез — вложенная папка тоже
+            return
+        if entries is None:
+            try:
+                entries = _list_level(lv.path, skip, failed, tick)
+            except OSError as e:
+                if _level_gone(e, lv, gone):
+                    log.info("Папка исчезла %s", lv.path)
+                    gone.add(lk)
+                else:
+                    # недоступна (права, сеть, длинный путь) или пропал корень источника
+                    # (возможно, не примонтирована шара) — записи под ней не трогаем
+                    log.warning("Не удалось прочитать папку %s: %s", lv.path, e)
+                    failed.append(lk)
+                return
+        read_ok[lk] = lv
+        for en in entries:
+            found.setdefault(_key(en.path), (en, lv))
 
     for lv in levels:
         lk = _key(lv.path)
-        if lk in seen_levels:
+        if lk in level_by_key:
             continue
-        seen_levels.add(lk)
-        if any(_is_under(lk, g) for g in gone):
-            gone.add(lk)  # родитель исчез — вложенная папка тоже
+        level_by_key[lk] = lv
+        read_level(lv)
+
+    # ---- переименованная раскрытая папка: та же папка под новым именем ----
+    dir_relinks = []  # (id, old_path, new_path, old_rel, new_rel)
+    gone_by_parent: dict[str, list[_Level]] = {}
+    for lk in sorted(gone, key=len):
+        lv = level_by_key.get(lk)
+        if lv is None or lv.parent_id is None:
             continue
+        pk = _key(ntpath.dirname(lv.path))
+        if pk in read_ok:
+            gone_by_parent.setdefault(pk, []).append(lv)
+    for pk, gone_lvs in gone_by_parent.items():
+        new_dirs = [en for k, (en, plv) in found.items()
+                    if en.kind == "dir" and k not in known_keys and _key(plv.path) == pk]
+        if len(new_dirs) != 1:
+            continue
+        nd = new_dirs[0]
         try:
-            entries = _list_level(lv.path, skip, failed, tick)
-        except OSError as e:
-            if _level_gone(e, lv, gone):
-                log.info("Папка исчезла %s", lv.path)
-                gone.add(lk)
-            else:
-                # недоступна (права, сеть, длинный путь) или пропал корень источника
-                # (возможно, не примонтирована шара) — записи под ней не трогаем
-                log.warning("Не удалось прочитать папку %s: %s", lv.path, e)
-                failed.append(lk)
+            nd_entries = _list_level(nd.path, skip, [], lambda: None)
+        except OSError:
             continue
-        read_ok.add(lk)
-        for en in entries:
-            found.setdefault(_key(en.path), (en, lv))
+        nd_names = {os.path.normcase(ntpath.basename(e.path)) for e in nd_entries}
+        matches = []
+        for lv in gone_lvs:
+            lk = _key(lv.path)
+            child_names = {os.path.normcase(ntpath.basename(r["path"])) for r in snap.values()
+                           if _key(ntpath.dirname(r["path"])) == lk}
+            if child_names & nd_names:
+                matches.append(lv)
+        if len(matches) != 1:
+            continue  # неоднозначно — как обычная пропажа
+        lv = matches[0]
+        old, old_key = lv.path, _key(lv.path)
+        new_rel = _rel(read_ok[pk], ntpath.basename(nd.path))
+        dir_relinks.append((lv.parent_id, old, nd.path, lv.rel_prefix, new_rel))
+        # уровни под старым путём переносим на новый и читаем в этом же скане
+        moved = sorted((x for x in level_by_key.values()
+                        if x.parent_id is not None and _is_under(_key(x.path), old_key)),
+                       key=lambda x: len(_key(x.path)))
+        for x in moved:
+            gone.discard(_key(x.path))
+        for x in moved:
+            suffix = x.path[len(old):]
+            nlv = _Level(nd.path + suffix, x.source_root, new_rel + x.rel_prefix[len(lv.rel_prefix):],
+                         x.parent_id, guard=guard_for(nd.path + suffix, x.source_root))
+            read_level(nlv, nd_entries if x is lv else None)
 
     def is_failed(k: str) -> bool:
         return any(_is_under(k, fd) for fd in failed)
@@ -263,30 +363,55 @@ def scan(conn, sources: list[str], destination: str | None,
     outside = _OutsideChecker()
     result = ScanResult()
     with conn:  # одна транзакция: при ошибке откат, БД не меняется
+        for fid, old, new, old_rel, new_rel in dir_relinks:
+            name = ntpath.basename(new)
+            conn.execute("UPDATE files SET path=?, name=?, rel_path=? WHERE id=?", (new, name, new_rel, fid))
+            _replace_prefix(conn, old, new, old_rel, new_rel)
+            result.relinked.append(fid)
+
         rows = conn.execute("SELECT * FROM files").fetchall()
+        by_id = {r["id"]: r for r in rows}
         known = {_key(r["path"]): r for r in rows}
         parent_of = {r["id"]: r["parent_id"] for r in rows}
 
-        missing = []
+        missing = []   # кандидаты на удаление (и перепривязку)
+        dropped = []   # непринадлежащие пользователю записи внутри назначения — без перепривязки
         undir_ids = set()  # бывшие папки, ставшие файлами: их уцелевших детей переподвешиваем
         for k, row in known.items():
             if k in found:
-                en, _ = found[k]
+                en, lv = found[k]
+                changed = False
                 if row["kind"] != en.kind:
                     conn.execute("UPDATE files SET kind=?, size=?, mtime_ns=?, loaded=0 WHERE id=?",
                                  (en.kind, en.size, en.mtime_ns, row["id"]))
-                    result.updated.append(row["id"])
+                    changed = True
                     if row["kind"] == "dir":
                         undir_ids.add(row["id"])
                 elif en.kind == "file" and (row["size"] != en.size or row["mtime_ns"] != en.mtime_ns):
                     conn.execute("UPDATE files SET size=?, mtime_ns=? WHERE id=?",
                                  (en.size, en.mtime_ns, row["id"]))
+                    changed = True
+                if not _placed(row):
+                    # неразложенный элемент — там, где его видно в дереве
+                    if _key(row["source_root"]) != _key(lv.source_root):
+                        conn.execute("UPDATE files SET source_root=?, rel_path=?, parent_id=? WHERE id=?",
+                                     (lv.source_root, _rel(lv, ntpath.basename(en.path)), lv.parent_id,
+                                      row["id"]))
+                        parent_of[row["id"]] = lv.parent_id
+                        changed = True
+                    elif row["parent_id"] != lv.parent_id:
+                        conn.execute("UPDATE files SET parent_id=? WHERE id=?", (lv.parent_id, row["id"]))
+                        parent_of[row["id"]] = lv.parent_id
+                        changed = True
+                if changed:
                     result.updated.append(row["id"])
+            elif in_dest_zone(k) and not _anchored(row, by_id, dest_key):
+                dropped.append(row)  # группы программы в назначении — не элементы дерева
             elif is_failed(k):
                 continue  # уровень не читался (сеть, права) — запись не трогаем
             elif k in read_ok:
                 continue  # папку только что прочитали — она существует
-            elif covered(k):
+            elif k != dest_key and covered(k):
                 missing.append(row)  # уровень прочитан, элемента в нём нет
             elif outside.status(row["path"]) == "gone":
                 missing.append(row)  # вне прочитанных уровней, отсутствие подтверждено
@@ -320,7 +445,7 @@ def scan(conn, sources: list[str], destination: str | None,
                 relinked_ids.add(fid)
                 used_new.add(_key(en.path))
 
-        to_remove = [row for row in missing if row["id"] not in relinked_ids]
+        to_remove = [row for row in missing if row["id"] not in relinked_ids] + dropped
         if len(to_remove) > BRAKE_MIN and len(to_remove) > BRAKE_SHARE * len(known):
             log.warning("Сканирование пропустило удаление %d записей из %d: слишком много "
                         "элементов пропало сразу", len(to_remove), len(known))
@@ -377,10 +502,12 @@ def _level_gone(e: OSError, lv: _Level, gone: set[str]) -> bool:
     return _isdir(parent) or _key(parent) in gone
 
 
+
+
 def expand(conn, item_id: int) -> list[int]:
     """Читает первый уровень папки-элемента, ставит loaded=1.
 
-    Возвращает id всех детей, найденных в папке (новых и уже известных).
+    Возвращает id детей папки (parent_id == item_id после записи): новых и уже известных.
     Ничего не удаляет: пропавших детей и саму папку, если её нет, решает следующий скан.
     """
     row = conn.execute("SELECT * FROM files WHERE id=?", (item_id,)).fetchone()
@@ -397,28 +524,35 @@ def expand(conn, item_id: int) -> list[int]:
         reason = e.strerror or str(e)
         raise OSError(f"Не удалось открыть папку: {reason}") from e
     lv = _Level(row["path"], row["source_root"], row["rel_path"], row["id"])
-    ids = []
+    prefix = row["path"] + "\\"
     with conn:
+        # уже известные записи этого уровня — по ключу без учёта регистра
+        known = {}
+        for r in conn.execute(
+                "SELECT * FROM files WHERE parent_id=? OR (substr(path, 1, ?) = ? AND instr(substr(path, ?), '\\') = 0)",
+                (item_id, len(prefix), prefix, len(prefix) + 1)):
+            known.setdefault(_key(r["path"]), r)
         for en in entries:
-            known = conn.execute("SELECT * FROM files WHERE path=?", (en.path,)).fetchone()
-            if known is None:
-                for r in conn.execute("SELECT * FROM files WHERE parent_id=?", (item_id,)):
-                    if _key(r["path"]) == _key(en.path):  # тот же путь в другом регистре
-                        known = r
-                        break
-            if known is None:
-                ids.append(_insert(conn, en, lv))
+            k = _key(en.path)
+            r = known.get(k)
+            if r is None:
+                r = conn.execute("SELECT * FROM files WHERE path=?", (en.path,)).fetchone()
+            if r is None:
+                _insert(conn, en, lv)
                 continue
-            if known["kind"] != en.kind:
-                if known["kind"] == "dir":
+            if r["kind"] != en.kind:
+                if r["kind"] == "dir":
                     # уцелевших детей бывшей папки — к её родителю, иначе их унесёт будущий CASCADE
-                    conn.execute("UPDATE files SET parent_id=? WHERE parent_id=?",
-                                 (known["parent_id"], known["id"]))
+                    conn.execute("UPDATE files SET parent_id=? WHERE parent_id=?", (r["parent_id"], r["id"]))
                 conn.execute("UPDATE files SET kind=?, size=?, mtime_ns=?, loaded=0 WHERE id=?",
-                             (en.kind, en.size, en.mtime_ns, known["id"]))
-            elif en.kind == "file" and (known["size"] != en.size or known["mtime_ns"] != en.mtime_ns):
-                conn.execute("UPDATE files SET size=?, mtime_ns=? WHERE id=?",
-                             (en.size, en.mtime_ns, known["id"]))
-            ids.append(known["id"])
+                             (en.kind, en.size, en.mtime_ns, r["id"]))
+            elif en.kind == "file" and (r["size"] != en.size or r["mtime_ns"] != en.mtime_ns):
+                conn.execute("UPDATE files SET size=?, mtime_ns=? WHERE id=?", (en.size, en.mtime_ns, r["id"]))
+            if not _placed(r) and (r["parent_id"] != item_id
+                                   or _key(r["source_root"]) != _key(row["source_root"])):
+                conn.execute("UPDATE files SET parent_id=?, source_root=?, rel_path=? WHERE id=?",
+                             (item_id, row["source_root"], _rel(lv, ntpath.basename(en.path)), r["id"]))
         conn.execute("UPDATE files SET loaded=1 WHERE id=?", (item_id,))
-    return ids
+        found_keys = {_key(en.path) for en in entries}
+        return [r["id"] for r in conn.execute("SELECT id, path FROM files WHERE parent_id=? ORDER BY id", (item_id,))
+                if _key(r["path"]) in found_keys]
