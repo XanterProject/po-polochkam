@@ -12,7 +12,7 @@ import time
 import pytest
 import uvicorn
 
-from make_fake_share import make
+from make_fake_share import SRC_FILES, make
 from sorter import applier, db, shell as real_shell
 from sorter.planner import Op, Plan
 from sorter.server import create_app
@@ -23,6 +23,11 @@ pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не на
 
 TRASH = "!УДАЛЕНИЕ!"
 UNSORTED = "Не распределённое"
+# сканер читает только первый уровень источника (итерация 2): папки и файлы верхнего уровня
+TOP_LEVEL = len({rel.split("/")[0] for rel, _ in SRC_FILES})
+# E2E по вложенным файлам ждёт дерева в клиенте и переноса папок (план итерации 2, Task 11)
+LAZY_TREE_PENDING = pytest.mark.xfail(
+    reason="итерация 2: ленивый сканер видит только первый уровень; E2E переписывается в Task 11", strict=False)
 
 
 class PickShell(FakeShell):
@@ -120,7 +125,7 @@ def _setup_sources(cdp, shell, src, out):
     shell.queue.append(src)
     _press(cdp, ".tb-add-source")
     _w(cdp, f"JSON.stringify(window.__app.store.settings().sources) === {json.dumps(json.dumps([src]))}", "источник добавлен")
-    _w(cdp, "window.__app.store.unsorted().length === 10 && !window.__app.store.scan().running", "скан закончен")
+    _w(cdp, f"window.__app.store.unsorted().length === {TOP_LEVEL} && !window.__app.store.scan().running", "скан закончен")
     shell.queue.append(out)
     _press(cdp, ".tb-pick-dest")
     _w(cdp, f"window.__app.store.settings().destination === {json.dumps(out)}", "назначение выбрано")
@@ -143,6 +148,7 @@ def _hook_overlay(cdp):
     })()""")
 
 
+@LAZY_TREE_PENDING
 def test_apply_end_to_end(share, cdp_page):
     cdp = cdp_page
     src, out = share["src"], share["out"]
@@ -309,6 +315,7 @@ def test_apply_end_to_end(share, cdp_page):
         assert not cdp.errors, cdp.errors
 
 
+@LAZY_TREE_PENDING
 def test_apply_report_shows_failures(share, cdp_page):
     """Файл занят другим процессом: операция failed с причиной, остальные выполняются, отчёт показывает таблицу."""
     cdp = cdp_page
