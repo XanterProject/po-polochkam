@@ -222,7 +222,7 @@ def test_summary_counts():
         links=[{"id": 1, "target_group_id": 1, "container_group_id": 3}],
     )
     plan = build_plan(snap, nothing)
-    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0}
+    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0, "skipped_dirs": 0}
     assert isinstance(plan, Plan)
 
 
@@ -490,7 +490,7 @@ def test_summary_has_dirs_and_token_covers_move_dir():
                    groups=[mk_group(1, "G")])
     plan = build_plan(snap, nothing)
     assert plan.summary == {"moves": 1, "dirs": 1, "to_trash": 0, "to_unsorted": 0,
-                            "links": 0, "rmdirs": 0}
+                            "links": 0, "rmdirs": 0, "skipped_dirs": 0}
     other = Plan(ops=[Op("move", o.src, o.dst, o.file_id) for o in plan.ops])
     assert plan_token(plan) != plan_token(other)
     assert plan_token(plan) == plan_token(build_plan(snap, nothing))
@@ -541,3 +541,42 @@ def test_dir_containing_destination_is_never_moved_whole():
                    destination="D:\\Share\\A\\B\\Dest")
     assert [(o.kind, o.dst) for o in build_plan(snap, nothing).ops if o.kind != "rmdir"] == [
         ("move", "D:\\Share\\A\\B\\Dest\\H\\a.pdf")]
+
+
+def test_unplaced_children_of_dest_holding_placed_dir_stay_put():
+    # назначение внутри разложенной папки A: A не переносится, её неразложенное
+    # содержимое остаётся на месте (не разбрасывается по «Не распределённому»)
+    a = mk_dir(1, "A", group_id=1, loaded=True)
+    x = mk_file(2, "A\\x.txt", parent_id=1)
+    sub = mk_dir(3, "A\\s", parent_id=1, loaded=False)
+    y = mk_file(4, "A\\y.txt", parent_id=1, group_id=2)  # разложенное — по своим правилам
+    out = SRC + "\\A\\Out"
+    snap = mk_snap(files=[a, x, sub, y], groups=[mk_group(1, "G"), mk_group(2, "H")],
+                   destination=out)
+    plan = build_plan(snap, nothing)
+    assert [(o.kind, o.file_id, o.dst) for o in plan.ops] == [("move", 4, out + "\\H\\y.txt")]
+    assert plan.summary["skipped_dirs"] == 1
+
+
+def test_dir_names_with_dots_have_no_extension():
+    snap = mk_snap(files=[mk_dir(1, "proj.v1", group_id=1)], groups=[mk_group(1, "G")])
+    plan = build_plan(snap, lambda p: ntpath.normcase(p) == ntpath.normcase("D:\\Dest\\G\\proj.v1"))
+    assert ops_of(plan, "move_dir")[0].dst == "D:\\Dest\\G\\proj.v1 (2)"
+    # повторное применение: «proj.v1 (2)» на месте, «proj (2).v1» — нет
+    stay = mk_dir(1, "proj.v1", group_id=1, path="D:\\Dest\\G\\proj.v1 (2)")
+    assert build_plan(mk_snap(files=[stay], groups=[mk_group(1, "G")]), lambda p: True).ops == []
+    odd = mk_dir(1, "proj.v1", group_id=1, path="D:\\Dest\\G\\proj (2).v1")
+    assert [o.dst for o in build_plan(mk_snap(files=[odd], groups=[mk_group(1, "G")]), nothing).ops] == [
+        "D:\\Dest\\G\\proj.v1"]
+
+
+def test_file_does_not_take_path_that_other_moves_need_as_folder():
+    # файл `sub` из другого источника против `sub\a.txt` раскрытой папки
+    src2 = "\\\\srv\\share\\in2"
+    lone = mk_file(1, "sub", root=src2)
+    d = mk_dir(2, "sub", loaded=True)
+    a = mk_file(3, "sub\\a.txt", parent_id=2)
+    dsts = {o.file_id: o.dst for o in build_plan(mk_snap(files=[lone, d, a]), nothing).ops
+            if o.kind == "move"}
+    assert dsts == {3: "D:\\Dest\\Не распределённое\\sub\\a.txt",
+                    1: "D:\\Dest\\Не распределённое\\sub (2)"}

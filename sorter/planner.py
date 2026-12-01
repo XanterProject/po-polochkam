@@ -36,11 +36,14 @@ def _norm(p: str) -> str:
     return ntpath.normcase(ntpath.normpath(p))
 
 
-def unique_path(path: str, taken: Callable[[str], bool]) -> str:
-    """`a.pdf` -> `a (2).pdf`, `a (3).pdf`…; без расширения -> `name (2)`."""
+def unique_path(path: str, taken: Callable[[str], bool], is_dir: bool = False) -> str:
+    """`a.pdf` -> `a (2).pdf`, `a (3).pdf`…; без расширения -> `name (2)`.
+
+    У папки «расширения» нет: `proj.v1` -> `proj.v1 (2)`.
+    """
     if not taken(path):
         return path
-    base, ext = ntpath.splitext(path)
+    base, ext = (path, "") if is_dir else ntpath.splitext(path)
     n = 2
     while True:
         cand = f"{base} ({n}){ext}"
@@ -49,14 +52,18 @@ def unique_path(path: str, taken: Callable[[str], bool]) -> str:
         n += 1
 
 
-def _in_place(current: str, desired: str) -> bool:
-    """Тот же путь или тот же каталог и имя вида `<stem> (N)<ext>`, N>=2 (результат unique_path)."""
+def _in_place(current: str, desired: str, is_dir: bool = False) -> bool:
+    """Тот же путь или тот же каталог и имя вида `<stem> (N)<ext>`, N>=2 (результат unique_path).
+
+    У папки расширение не отделяется: `<имя> (N)`.
+    """
     c, d = _norm(current), _norm(desired)
     if c == d:
         return True
     if ntpath.dirname(c) != ntpath.dirname(d):
         return False
-    stem, ext = ntpath.splitext(ntpath.basename(d))
+    name = ntpath.basename(d)
+    stem, ext = (name, "") if is_dir else ntpath.splitext(name)
     m = re.fullmatch(re.escape(stem) + r" \((\d+)\)" + re.escape(ext), ntpath.basename(c))
     return m is not None and int(m.group(1)) >= 2
 
@@ -98,12 +105,21 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     def group_dir(gid: int) -> str:
         return ntpath.join(dest, *group_parts(gid))
 
+    dir_cache: dict[str, str] = {}
+
+    def ndir(p: str) -> str:
+        """ntpath.dirname с кэшем: обходы предков многократно проходят одни и те же папки."""
+        r = dir_cache.get(p)
+        if r is None:
+            r = dir_cache[p] = ntpath.dirname(p)
+        return r
+
     def ancestors_into(path_norm: str, acc: set[str]) -> None:
         """Добавляет path_norm и всех его предков; останавливается на уже добавленном."""
         t = path_norm
         while t not in acc:
             acc.add(t)
-            parent = ntpath.dirname(t)
+            parent = ndir(t)
             if parent == t:
                 break
             t = parent
@@ -132,12 +148,15 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         k = nrm(f["path"]).rstrip("\\")
         return dest_key == k or dest_key.startswith(k + "\\")
 
-    def anchor(f: dict) -> bool:
-        """Разложенная папка, которая переносится целиком вместе с содержимым."""
-        return is_dir(f) and placed(f) and not holds_dest(f)
+    def container(f: dict) -> bool:
+        """Разложенная папка: её неразложенное содержимое отдельно не планируется — оно
+        едет вместе с ней или (если папка держит назначение и не переносится) остаётся на месте."""
+        return is_dir(f) and placed(f)
+
+    skipped_dirs = sum(1 for f in items if container(f) and holds_dest(f))
 
     # «внутри разложенной папки»: предок по цепочке parent_id или по префиксу пути разложен
-    placed_dir_paths = {nrm(f["path"]) for f in items if anchor(f)}
+    placed_dir_paths = {nrm(f["path"]) for f in items if container(f)}
     chain_memo: dict[int, bool] = {}  # id -> «сам разложен или внутри разложенного»
 
     def inside_by_chain(f: dict) -> bool:
@@ -151,7 +170,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
                 break
             if cid in path:  # цикл в данных: не считаем вложенным
                 break
-            if anchor(cur):
+            if container(cur):
                 result = chain_memo[cid] = True
                 break
             path.append(cid)
@@ -165,7 +184,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     def inside_by_path(f: dict) -> bool:
         if not placed_dir_paths:
             return False
-        t = ntpath.dirname(nrm(f["path"]))
+        t = ndir(nrm(f["path"]))
         seen: list[str] = []
         res = False
         while True:
@@ -176,7 +195,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
                 res = True
                 break
             seen.append(t)
-            parent = ntpath.dirname(t)
+            parent = ndir(t)
             if parent == t:
                 break
             t = parent
@@ -192,7 +211,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         g = groups.get(f["group_id"]) if f["group_id"] is not None else None
         if g is None:
             if inside_by_chain(f) or inside_by_path(f):
-                continue  # едет вместе с разложенной папкой-предком
+                continue  # едет вместе с разложенной папкой-предком (или остаётся с ней)
             if is_dir(f) and f.get("loaded"):
                 continue  # раскрытая папка сама не переносится: её содержимое — по своим правилам
             wanted.append((f, ntpath.join(dest, UNSORTED_DIR, f["rel_path"]), "unsorted"))
@@ -205,7 +224,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     kept_dirs: set[str] = set()  # папки, стоящие на месте, и их предки: не rmdir
     pending_files, pending_dirs = [], []
     for f, desired, kind in wanted:
-        if _in_place(f["path"], desired):
+        cur_n, want_n = nrm(f["path"]), nrm(desired)
+        if cur_n == want_n or (ndir(cur_n) == ndir(want_n) and _in_place(f["path"], desired, is_dir(f))):
             reserved.add(nrm(f["path"]))
             if is_dir(f):
                 ancestors_into(nrm(f["path"]), kept_dirs)
@@ -215,17 +235,20 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     def depth(p: str) -> int:
         return nrm(p).count("\\")
 
-    group_dirs = {nrm(group_dir(gid)) for gid, g in groups.items() if g["kind"] != "trash"}
+    # папки, которые появятся из-за операций (предки назначений, папки групп). unique_path
+    # меняет только последнее имя, поэтому каталог назначения = каталог желаемого пути и
+    # множество известно заранее. Ни файл, ни переносимая папка не встают на такой путь:
+    # файл не помешал бы создать папку, папка не слилась бы с создаваемой.
+    implicit: set[str] = set()
+    for gid, g in groups.items():
+        if g["kind"] != "trash":
+            ancestors_into(nrm(group_dir(gid)), implicit)
+    for f, desired, kind in pending_files + pending_dirs:
+        ancestors_into(ndir(nrm(desired)), implicit)
 
     def taken_file(p: str) -> bool:
         n = nrm(p)
-        return n in reserved or n in group_dirs or exists(p)
-
-    # папки, которые появятся из-за других операций (предки назначений, папки групп):
-    # переносимая папка не должна встать на такой путь — это было бы слияние
-    implicit: set[str] = set()
-    for gd in group_dirs:
-        ancestors_into(gd, implicit)
+        return n in reserved or n in implicit or exists(p)
 
     def taken_dir(p: str) -> bool:
         n = nrm(p)
@@ -239,13 +262,10 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         reserved.add(nrm(dst))
         moves.append(Op("move", f["path"], dst, f["id"]))
         kind_of[f["id"]] = kind
-    if pending_dirs:
-        for m in moves:
-            ancestors_into(ntpath.dirname(nrm(m.dst)), implicit)
     # глубже по назначению — раньше: мелкая папка не займёт путь-предок глубокой
     pending_dirs.sort(key=lambda w: (-depth(w[1]), -depth(w[0]["path"]), w[0]["id"]))
     for f, desired, kind in pending_dirs:
-        dst = unique_path(desired, taken_dir)
+        dst = unique_path(desired, taken_dir, is_dir=True)
         reserved.add(nrm(dst))
         ancestors_into(nrm(dst), implicit)
         moves.append(Op("move_dir", f["path"], dst, f["id"]))
@@ -277,7 +297,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     # перемещения или папка, стоящая на месте; множество предков даёт проверку за O(1).
     busy: set[str] = set(kept_dirs)
     for m in moves:
-        ancestors_into(nrm(ntpath.dirname(m.dst)), busy)
+        ancestors_into(nrm(ndir(m.dst)), busy)
     moved_dirs = {nrm(m.src) for m in moves if m.kind == "move_dir"}
     cand: dict[str, tuple[str, int]] = {}
     root_keys: dict[str, str] = {}
@@ -286,11 +306,11 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         rk = root_keys.get(root)
         if rk is None:
             rk = root_keys[root] = nrm(root).rstrip("\\") + "\\"
-        d = ntpath.dirname(m.src)
+        d = ndir(m.src)
         nd = nrm(d)
         while nd.startswith(rk) and nd not in cand:  # предки уже добавленной папки уже есть
             cand[nd] = (d, nd.count("\\") + 1)
-            d, nd = ntpath.dirname(d), ntpath.dirname(nd)
+            d, nd = ndir(d), ndir(nd)
 
     under_memo: dict[str, bool] = {}
 
@@ -308,7 +328,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
                 res = True
                 break
             seen.append(t)
-            parent = ntpath.dirname(t)
+            parent = ndir(t)
             if parent == t:
                 break
             t = parent
@@ -323,5 +343,6 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     return Plan(
         ops=moves + shortcuts + rmdirs,
         summary={"moves": n_files, "dirs": len(moves) - n_files, "to_trash": to_trash,
-                 "to_unsorted": to_unsorted, "links": len(shortcuts), "rmdirs": len(rmdirs)},
+                 "to_unsorted": to_unsorted, "links": len(shortcuts), "rmdirs": len(rmdirs),
+                 "skipped_dirs": skipped_dirs},
     )
