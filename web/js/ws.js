@@ -67,13 +67,16 @@ export function connect(opts = {}) {
   open();
 
   return {
+    // Промис несёт номер запроса в .req (чтобы сопоставить промежуточные сообщения вроде expand_wait).
     send(type, payload = {}) {
-      return new Promise((resolve, reject) => {
-        const req = ++reqId;
+      const req = ++reqId;
+      const p = new Promise((resolve, reject) => {
         pending.set(req, { resolve, reject });
         if (ready) raw(type, payload, req);
         else queue.push({ type, payload, req });
       });
+      p.req = req;
+      return p;
     },
     on(type, fn) {
       if (!handlers.has(type)) handlers.set(type, new Set());

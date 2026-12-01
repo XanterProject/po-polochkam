@@ -182,7 +182,7 @@ def _calls(shell, n, cdp):
 def test_file_menu_sidebar_digits_and_clicks(page):
     cdp, shell = page, page.shell
     base = len(shell.calls)
-    fid = int(cdp.eval("document.querySelector('.vl-row').dataset.id"))
+    fid = int(cdp.eval("document.querySelector('.vl-row[data-id]').dataset.id"))
     for digit in "123":
         _right_click(cdp, *_row(cdp))
         _menu(cdp)
@@ -226,7 +226,7 @@ def test_file_menu_sidebar_digits_and_clicks(page):
 def test_trash_unassign_and_multiselect(page):
     cdp = page
     trash = cdp.eval("window.__app.store.groups().find((g) => g.kind === 'trash').id")
-    fid = int(cdp.eval("document.querySelector('.vl-row').dataset.id"))
+    fid = int(cdp.eval("document.querySelector('.vl-row[data-id]').dataset.id"))
     n0 = cdp.eval("window.__app.store.unsorted().length")
     _right_click(cdp, *_row(cdp))
     _menu(cdp)

@@ -2,6 +2,11 @@
 const AUTO_COLLAPSE = 50;
 const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
 const byName = (a, b) => collator.compare(a.name, b.name);
+// папки раньше файлов, внутри — по имени
+const byTree = (a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || byName(a, b);
+// ключ источника: как scanner._key (без регистра, слэши и хвост нормализованы)
+export const rootKey = (p) => (p || "").replace(/\//g, "\\").replace(/(?<=.)\\+$/, "").toLowerCase();
+const isPlacedSelf = (f) => (f.group_id ?? null) !== null || (f.x != null && f.y != null);
 
 export function createStore() {
   let settings = {};
@@ -29,10 +34,17 @@ export function createStore() {
     const childrenByParent = new Map();
     const usage = new Map();
     const linksByContainer = new Map();
+    const byParent = new Map(); // id папки -> дети
+    const topBySource = new Map(); // ключ источника -> элементы первого уровня
     for (const f of maps.files.values()) {
       const k = f.group_id ?? null;
       if (!filesByGroup.has(k)) filesByGroup.set(k, []);
       filesByGroup.get(k).push(f);
+      const pid = f.parent_id ?? null;
+      const m = pid === null ? topBySource : byParent;
+      const mk = pid === null ? rootKey(f.source_root) : pid;
+      if (!m.has(mk)) m.set(mk, []);
+      m.get(mk).push(f);
     }
     for (const g of maps.groups.values()) {
       const k = g.parent_id ?? null;
@@ -46,9 +58,14 @@ export function createStore() {
     }
     const targetName = (l) => (maps.groups.get(l.target_group_id) || { name: "" }).name;
     for (const arr of filesByGroup.values()) arr.sort(byName);
+    for (const arr of byParent.values()) arr.sort(byTree);
+    for (const arr of topBySource.values()) arr.sort(byTree);
     for (const arr of childrenByParent.values()) arr.sort(byName);
     for (const arr of linksByContainer.values()) arr.sort((a, b) => collator.compare(targetName(a), targetName(b)));
-    return (cache = { filesByGroup, childrenByParent, usage, linksByContainer, totals: new Map() });
+    return (cache = {
+      filesByGroup, childrenByParent, usage, linksByContainer, byParent, topBySource,
+      totals: new Map(), placed: new Map(), visible: null,
+    });
   };
   const fill = (m, arr) => {
     m.clear();
@@ -98,6 +115,61 @@ export function createStore() {
     tags: () => [...maps.tags.values()],
     links: () => [...maps.links.values()],
     unsorted: () => idx().filesByGroup.get(null) || [],
+    // Источники дерева: из настроек, затем «осиротевшие» корни, у которых остались элементы первого уровня.
+    roots() {
+      const out = [];
+      const seen = new Set();
+      for (const p of settings.sources || []) {
+        const k = rootKey(p);
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push({ key: k, path: p });
+        }
+      }
+      const extra = new Map();
+      for (const [k, arr] of idx().topBySource) if (!seen.has(k)) extra.set(k, arr[0].source_root);
+      for (const [k, p] of [...extra].sort((a, b) => collator.compare(a[1], b[1]))) out.push({ key: k, path: p });
+      return out;
+    },
+    // Дети папки (parentId) или элементы первого уровня источника (parentId null): папки, затем файлы.
+    children(parentId, sourceRoot) {
+      const c = idx();
+      if (parentId === null || parentId === undefined) return c.topBySource.get(rootKey(sourceRoot)) || [];
+      return c.byParent.get(parentId) || [];
+    },
+    // Элемент «разложен»: лежит в группе, или в пустоте полотна, или внутри такой папки.
+    isPlaced(id) {
+      const c = idx();
+      const walk = (fid, depth) => {
+        if (c.placed.has(fid)) return c.placed.get(fid);
+        const f = maps.files.get(fid);
+        let r = false;
+        if (f) {
+          r = isPlacedSelf(f) || (f.parent_id != null && depth < 200 && walk(f.parent_id, depth + 1));
+        }
+        c.placed.set(fid, r);
+        return r;
+      };
+      return walk(id, 0);
+    },
+    // Все нераспределённые элементы на прочитанных уровнях (для опроса), по имени.
+    unsortedVisible() {
+      const c = idx();
+      const sig = (settings.sources || []).join("|");
+      if (c.visible && c.visible.sig === sig) return c.visible.list;
+      const list = [];
+      const walk = (arr) => {
+        for (const f of arr) {
+          if (isPlacedSelf(f)) continue;
+          list.push(f);
+          if (f.kind === "dir" && f.loaded) walk(c.byParent.get(f.id) || []);
+        }
+      };
+      for (const r of this.roots()) walk(c.topBySource.get(r.key) || []);
+      list.sort(byName);
+      c.visible = { sig, list };
+      return list;
+    },
     childGroups: (id) => idx().childrenByParent.get(id ?? null) || [],
     groupFiles: (id) => idx().filesByGroup.get(id) || [],
     groupLinks: (id) => idx().linksByContainer.get(id) || [],

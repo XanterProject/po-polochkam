@@ -40,7 +40,7 @@ const conn = connect();
 const camera = createCamera({ x: 0, y: 0, zoom: 1 });
 const canvas = createCanvas(document.getElementById("canvas"), store, camera, conn);
 const selection = createSelection();
-const sidebar = createSidebar({ store, selection });
+const sidebar = createSidebar({ store, selection, conn, overlayRoot: document.getElementById("overlay-root") });
 canvas.isSelected = (id) => selection.has(id);
 selection.onChange(() => canvas.render());
 attachRubberBand({ el: document.getElementById("canvas"), canvas, camera, selection });

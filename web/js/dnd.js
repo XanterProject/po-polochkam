@@ -1,6 +1,6 @@
 // Перетаскивание файлов (из панели и с полотна) на группы и на панель. Клик = выделение.
 import { handleClick } from "./selection.js";
-import { filesWord } from "./sidebar.js";
+import { filesWord, itemsWord } from "./sidebar.js";
 import { showToast } from "./toast.js";
 
 const THRESHOLD = 4;
@@ -28,7 +28,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
 
   function onDown(e, source) {
     if (e.button !== 0 || press) return;
-    if (e.target.closest && e.target.closest(".tag-x")) return;
+    if (e.target.closest && e.target.closest(".tag-x, .row-arrow")) return; // стрелка дерева — не выделение и не перенос
     const el = e.target.closest && e.target.closest(source === "canvas" ? ".card-file, .card-link" : ".vl-row");
     if (!el || !el.dataset.id) return;
     press = {
@@ -78,7 +78,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
       ids: selection.ids().filter((id) => store.file(id)), ghost,
       from: press.el.getBoundingClientRect(), clone: press.el.cloneNode(true),
     };
-    ghost.textContent = filesWord(drag.ids.length);
+    ghost.textContent = (drag.ids.some((id) => store.file(id).kind === "dir") ? itemsWord : filesWord)(drag.ids.length);
   }
 
   function dropTarget(x, y) {

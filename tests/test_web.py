@@ -262,9 +262,11 @@ DND_READY_JS = """(async () => {
 
 ROW_POS_JS = """(async (idx) => {
   const list = document.getElementById('unsorted-list');
-  list.scrollTop = Math.max(0, idx * 28 - 56);
+  // строка 0 в дереве — узел источника, поэтому элемент idx лежит на позиции idx + 1
+  const pos = idx + 1;
+  list.scrollTop = Math.max(0, pos * 28 - 56);
   await new Promise((r) => requestAnimationFrame(() => r()));
-  const row = document.querySelector('.vl-row[data-index="' + idx + '"]');
+  const row = document.querySelector('.vl-row[data-index="' + pos + '"]');
   const b = row.getBoundingClientRect();
   return [b.left + 40, b.top + b.height / 2];
 })"""
@@ -300,6 +302,12 @@ def _drag(cdp, a, b, mods=0):
         y = a[1] + (b[1] - a[1]) * i / 8
         _mouse(cdp, "mouseMoved", x, y, mods, buttons=1)
     _mouse(cdp, "mouseReleased", *b, mods, button="left", clickCount=1)
+
+
+def _items_word(n):
+    m10, m100 = n % 10, n % 100
+    w = "элемент" if m10 == 1 and m100 != 11 else "элемента" if 2 <= m10 <= 4 and not 12 <= m100 <= 14 else "элементов"
+    return f"{n} {w}"
 
 
 def _wait(cdp, expr, tries=50):
@@ -339,7 +347,7 @@ def test_select_500_drag_to_group_and_back(dnd_url, cdp_page):
     assert cdp_page.eval(f"window.__app.store.groupFiles({gid}).length") == tgt["before"] + 500
     assert str(tgt["before"] + 500) == cdp_page.eval(
         f"document.querySelector('.group[data-id=\"{gid}\"] > .group-header .group-count').textContent")
-    assert f"{total - 500} файлов" in cdp_page.eval("document.querySelector('.unsorted-counter').textContent")
+    assert _items_word(total - 500) in cdp_page.eval("document.querySelector('.unsorted-counter').textContent")
     # обратно: тянем выделенную карточку с полотна на панель
     pos = _wait(cdp_page, """(() => {
       const s = window.__app.selection;

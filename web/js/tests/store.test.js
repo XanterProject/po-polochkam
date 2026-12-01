@@ -120,3 +120,60 @@ test("sortedTags and fileTags use ru collator", () => {
   assertEq(s.fileTags(1).map((t) => t.name), ["тег10", "яблоко"]);
   assertEq(s.fileTags(5), []);
 });
+
+// ---------- дерево ----------
+const SRC = "C:\\s";
+const item = (id, name, parent_id = null, extra = {}) => ({
+  id, path: SRC + "\\" + name, source_root: SRC, rel_path: name, name, ext: "", size: 1, mtime_ns: 1,
+  group_id: null, tags: [], kind: "file", parent_id, loaded: false, x: null, y: null, ...extra,
+});
+const dir = (id, name, parent_id = null, extra = {}) => item(id, name, parent_id, { kind: "dir", ...extra });
+const treeSnap = (files, sources = [SRC]) => snap({ settings: { sources }, files });
+
+test("children: folders first, then files, ru numeric collation", () => {
+  const s = createStore();
+  s.applySnapshot(treeSnap([item(1, "б10"), item(2, "б2"), dir(3, "Яя"), dir(4, "Аа"), item(5, "а1"), item(6, "x", 3)]));
+  assertEq(s.children(null, SRC).map((f) => f.id), [4, 3, 5, 2, 1]);
+  assertEq(s.children(3).map((f) => f.id), [6]);
+  assertEq(s.children(4), []);
+  // ключ источника не зависит от регистра и косой черты
+  assertEq(s.children(null, "c:/S/").length, 5);
+});
+
+test("isPlaced: group, x/y, placed ancestor", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    groups: [group(1, "G")],
+    settings: { sources: [SRC] },
+    files: [
+      item(1, "free"), item(2, "ing", null, { group_id: 1 }), item(3, "air", null, { x: 5, y: 7 }),
+      dir(4, "D", null, { group_id: 1, loaded: true }), item(5, "in-d", 4), dir(6, "D2", 4, { loaded: true }), item(7, "deep", 6),
+      dir(8, "free-dir", null, { loaded: true }), item(9, "child", 8),
+    ],
+  }));
+  const placed = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((id) => s.isPlaced(id));
+  assertEq(placed, [2, 3, 4, 5, 6, 7]);
+  assertEq(s.isPlaced(999), false);
+  // перемещение предка отражается после патча
+  s.applyPatch({ upsert: { files: [{ ...s.file(8), x: 1, y: 1 }] } });
+  assertEq(s.isPlaced(9), true);
+});
+
+test("unsortedVisible: loaded levels only, placed hidden, survivors under their source", () => {
+  const s = createStore();
+  s.applySnapshot(treeSnap([
+    dir(1, "Открытая", null, { loaded: true }), item(2, "в-открытой", 1),
+    dir(3, "Закрытая", null, { loaded: false }), item(4, "не-прочитан", 3),
+    dir(5, "Разложена", null, { loaded: true, group_id: 9 }), item(6, "внутри", 5),
+    item(7, "вылет", null, { rel_path: "Пропавшая\\вылет" }), item(8, "в-пустоте", null, { x: 1, y: 2 }),
+  ]));
+  assertEq(s.unsortedVisible().map((f) => f.name), ["в-открытой", "вылет", "Закрытая", "Открытая"]);
+});
+
+test("roots: settings sources first, then orphan source roots with items", () => {
+  const s = createStore();
+  const other = item(1, "z", null, { source_root: "D:\\old", path: "D:\\old\\z" });
+  s.applySnapshot(treeSnap([other, item(2, "a")], [SRC, "E:\\empty"]));
+  assertEq(s.roots().map((r) => r.path), [SRC, "E:\\empty", "D:\\old"]);
+  assertEq(s.children(null, "D:\\old").map((f) => f.id), [1]);
+});
