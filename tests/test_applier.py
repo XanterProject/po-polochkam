@@ -336,3 +336,131 @@ def test_shortcut_target_existing_folder_untouched(conn, tmp_path):
     run_id = applier.start_run(conn, Plan(ops=[Op("shortcut", str(dst / "G"), lnk)]))
     res = applier.execute(conn, run_id, SpyFs(), log_dir=str(tmp_path / "logs"))
     assert res.failed == [] and open(keep, encoding="utf-8").read() == "keep"
+
+
+def add_db_dir(conn, path, root, parent_id=None):
+    cur = conn.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, kind, parent_id, loaded)"
+        " VALUES (?,?,?,?,'dir',?,1)",
+        (path, root, os.path.relpath(path, root), os.path.basename(path), parent_id))
+    conn.commit()
+    return cur.lastrowid
+
+
+def add_db_child(conn, path, root, parent_id, kind="file"):
+    cur = conn.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, kind, parent_id)"
+        " VALUES (?,?,?,?,?,?)",
+        (path, root, os.path.relpath(path, root), os.path.basename(path), kind, parent_id))
+    conn.commit()
+    return cur.lastrowid
+
+
+def test_move_dir_rewrites_descendant_paths(conn, tmp_path):
+    """Review Focus 5: после переноса папки записи всех потомков указывают на новые пути."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "100%_proj")
+    mk(d + "\\a.txt")
+    mk(d + "\\sub\\b.txt")
+    mk(str(src / "100x_proj_other" / "c.txt"))  # соседняя папка: LIKE '_' её бы зацепил
+    did = add_db_dir(conn, d, str(src))
+    aid = add_db_child(conn, d + "\\a.txt", str(src), did)
+    sid = add_db_child(conn, d + "\\sub", str(src), did, "dir")
+    bid = add_db_child(conn, d + "\\sub\\b.txt", str(src), sid)
+    oid = add_db_dir(conn, str(src / "100x_proj_other"), str(src))
+    cid = add_db_child(conn, str(src / "100x_proj_other" / "c.txt"), str(src), oid)
+    target = str(dst / "G" / "100%_proj")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, target, did)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.done == 1
+    assert os.path.exists(target + "\\sub\\b.txt") and not os.path.exists(d)
+    assert tuple(row(conn, did)) == (target, "100%_proj")
+    assert row(conn, aid)["path"] == target + "\\a.txt"
+    assert row(conn, sid)["path"] == target + "\\sub"
+    assert row(conn, bid)["path"] == target + "\\sub\\b.txt"
+    assert row(conn, cid)["path"] == str(src / "100x_proj_other" / "c.txt")
+    r = conn.execute("SELECT parent_id, rel_path FROM files WHERE id=?", (bid,)).fetchone()
+    assert r["parent_id"] == sid and r["rel_path"] == "100%_proj\\sub\\b.txt"
+    assert ops_status(conn, run_id) == ["done"]
+
+
+def test_move_dir_conflict_suffix(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "proj.v1")
+    mk(d + "\\a.txt")
+    mk(str(dst / "G" / "proj.v1" / "old.txt"))
+    did = add_db_dir(conn, d, str(src))
+    aid = add_db_child(conn, d + "\\a.txt", str(src), did)
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, str(dst / "G" / "proj.v1"), did)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    want = str(dst / "G" / "proj.v1 (2)")
+    assert res.failed == [] and os.path.exists(want + "\\a.txt")
+    assert os.path.exists(str(dst / "G" / "proj.v1" / "old.txt"))  # не слито
+    assert not os.path.exists(str(dst / "G" / "proj.v1" / "a.txt"))
+    assert tuple(row(conn, did)) == (want, "proj.v1 (2)")
+    assert row(conn, aid)["path"] == want + "\\a.txt"
+    assert conn.execute("SELECT dst FROM apply_ops WHERE run_id=?", (run_id,)).fetchone()[0] == want
+
+
+def test_resume_after_crash_mid_dir_move(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "proj")
+    mk(d + "\\a.txt")
+    did = add_db_dir(conn, d, str(src))
+    aid = add_db_child(conn, d + "\\a.txt", str(src), did)
+    target = str(dst / "proj")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, target, did)]))
+    conn.execute("UPDATE apply_ops SET status='started' WHERE run_id=?", (run_id,))
+    conn.commit()
+    os.makedirs(dst)
+    os.rename(d, target)
+    fs = SpyFs()
+    res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert fs.moves == [] and res.failed == [] and res.done == 1
+    assert tuple(row(conn, did)) == (target, "proj")
+    assert row(conn, aid)["path"] == target + "\\a.txt"
+
+
+def test_locked_file_inside_dir_fails_op_others_continue(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d1, d2 = str(src / "locked"), str(src / "free")
+    mk(d1 + "\\a.txt")
+    mk(d2 + "\\b.txt")
+    i1, i2 = add_db_dir(conn, d1, str(src)), add_db_dir(conn, d2, str(src))
+    a = add_db_child(conn, d1 + "\\a.txt", str(src), i1)
+    b = add_db_child(conn, d2 + "\\b.txt", str(src), i2)
+
+    def locked(s, d):
+        if s == d1:
+            raise PermissionError("Файл занят другим процессом")
+
+    plan = Plan(ops=[Op("move_dir", d1, str(dst / "locked"), i1),
+                     Op("move_dir", d2, str(dst / "free"), i2)])
+    run_id = applier.start_run(conn, plan)
+    res = applier.execute(conn, run_id, SpyFs(on_move=locked), log_dir=str(tmp_path / "logs"))
+    assert res.done == 1 and len(res.failed) == 1 and "занят" in res.failed[0]["error"]
+    assert os.path.exists(d1 + "\\a.txt")
+    assert row(conn, i1)["path"] == d1 and row(conn, a)["path"] == d1 + "\\a.txt"
+    assert row(conn, b)["path"] == str(dst / "free" / "b.txt")
+    assert ops_status(conn, run_id) == ["failed", "done"]
+
+
+def test_move_dir_stale_rows_at_new_paths_do_not_abort(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "proj")
+    mk(d + "\\a.txt")
+    did = add_db_dir(conn, d, str(src))
+    aid = add_db_child(conn, d + "\\a.txt", str(src), did)
+    target = str(dst / "proj")
+    s_dir = conn.execute("INSERT INTO files(path, source_root, rel_path, name, kind) "
+                         "VALUES (?,?,?,?,'dir')", (target, str(dst), "proj", "proj")).lastrowid
+    s_file = conn.execute("INSERT INTO files(path, source_root, rel_path, name) VALUES (?,?,?,?)",
+                          (target + "\\a.txt", str(dst), "proj\\a.txt", "a.txt")).lastrowid
+    conn.commit()
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, target, did)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    # цель-папка в БД устарела, но на диске её нет -> просто переезжаем
+    assert res.failed == [] and res.done == 1
+    assert row(conn, did)["path"] == target and row(conn, aid)["path"] == target + "\\a.txt"
+    for stale in (s_dir, s_file):
+        assert conn.execute("SELECT 1 FROM files WHERE id=?", (stale,)).fetchone() is None

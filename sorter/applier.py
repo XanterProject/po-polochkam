@@ -164,14 +164,15 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
             note = None
             outcome = "OK"
             try:
-                if kind == "move":
+                if kind in ("move", "move_dir"):
+                    is_dir = kind == "move_dir"
                     if was_started and not fs.exists(src) and fs.exists(dst):
                         moved = True  # переименование успело, журнал — нет
                     elif not fs.exists(src):
                         raise FileNotFoundError("файл исчез")
                     else:
                         if fs.exists(dst):
-                            dst = unique_path(dst, fs.exists)
+                            dst = unique_path(dst, fs.exists, is_dir=is_dir)
                         conn.execute("UPDATE apply_ops SET status='started', dst=? "
                                      "WHERE run_id=? AND seq=?", (dst, run_id, seq))
                         conn.commit()
@@ -181,6 +182,8 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                         # строка с путём dst устарела: наш файл теперь там
                         conn.execute("DELETE FROM files WHERE path=? AND id IS NOT ?",
                                      (dst, op["file_id"]))
+                        if is_dir:
+                            _rewrite_descendants(conn, src, dst)
                         finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
                     except Exception as e:  # noqa: BLE001
                         conn.rollback()
@@ -222,6 +225,20 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
         if log_file:
             log_file.close()
     return _result(conn, run_id)
+
+
+def _rewrite_descendants(conn, old: str, new: str) -> None:
+    """После переноса папки: записи под old переезжают под new (parent_id/rel_path не меняются).
+
+    Сравнение по substr (без LIKE — `%`/`_` в именах безопасны). Устаревшие строки,
+    уже занимающие новые пути потомков, удаляются до обновления (как для файлов).
+    Вызывается внутри транзакции операции; без commit.
+    """
+    op, np_ = old.rstrip("\\") + "\\", new.rstrip("\\") + "\\"
+    conn.execute("DELETE FROM files WHERE substr(path, 1, ?) = ?"
+                 " AND substr(path, 1, ?) IS NOT ?", (len(np_), np_, len(op), op))
+    conn.execute("UPDATE files SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
+                 (np_, len(op) + 1, len(op), op))
 
 
 def _result(conn, run_id: int) -> ApplyResult:
