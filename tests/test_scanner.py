@@ -972,3 +972,30 @@ def test_items_landing_inside_moving_unsorted_dir_stay_in_unsorted_on_disk(tmp_p
     assert os.path.isfile(os.path.join(uns, "x", "y", "z", "n.txt"))
     assert os.path.isfile(os.path.join(uns, "x", "y", "z", "w", "deep.txt"))
     assert not os.path.exists(os.path.join(dest, "G", "x", "y"))
+
+
+def test_items_moved_to_unsorted_belong_to_unsorted_root_after_apply_and_scan(tmp_path, conn):
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    uns = os.path.join(dest, UNSORTED)
+    write(os.path.join(src, "A", "B", "X", "deep.txt"))
+    write(os.path.join(src, "A", "B", "f.txt"))
+    write(os.path.join(src, "G1", "g.txt"))
+    os.makedirs(dest)
+    st = State(conn)
+    st.set_settings(sources=[src], destination=dest)
+    scan(conn, [src], dest)
+    expand_name(conn, "A")
+    expand_name(conn, "B")
+    g = st.create_group("Grp")
+    st.assign_files([item_id(conn, "G1")], g["id"])
+    res = _apply(conn, st, str(tmp_path / "logs"))
+    assert res.failed == []
+    for when in ("after apply", "after scan"):
+        for name in ("X", "f.txt"):
+            r = item(conn, name)
+            assert r["source_root"] == uns and r["path"].startswith(uns + os.sep), (when, name)
+            assert r["rel_path"] == os.path.relpath(r["path"], uns), (when, name)
+        # ни одна запись не числится под старым источником, лёжа в «Не распределённое»
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE source_root=? AND substr(path,1,?)=?",
+                            (src, len(uns), uns)).fetchone()[0] == 0
+        scan(conn, [src], dest)

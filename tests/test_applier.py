@@ -1,3 +1,4 @@
+import json
 import ntpath
 import os
 
@@ -585,3 +586,50 @@ def test_error_after_rename_never_marks_failed(conn, tmp_path):
         ap._detach_if_moved_out = orig
     assert res.failed == [] and res.done == 1
     assert ops_status(conn, run_id) == ["done"]
+
+
+# ---------- финальное ревью итерации 2 ----------
+
+def _set_dest(conn, dest):
+    conn.execute("INSERT INTO settings(key, value) VALUES ('destination', ?)", (json.dumps(dest),))
+    conn.commit()
+
+
+def test_move_into_unsorted_rebases_record_and_descendants(conn, tmp_path):
+    """Перенос в «Не распределённое»: запись (и потомки перенесённой папки) переезжают
+    в корень «Не распределённое» — иначе дерево показывает их и под старым источником."""
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    uns = os.path.join(dest, "Не распределённое")
+    _set_dest(conn, dest)
+    f = mk(os.path.join(src, "A", "f.txt"))
+    d = os.path.join(src, "A", "Dir")
+    child = mk(os.path.join(d, "c.txt"))
+    os.makedirs(os.path.join(uns, "A"))
+    a_id = add_db_file(conn, os.path.join(uns, "A"), uns)  # уже известная папка в «Не распределённое»
+    old_parent = add_db_file(conn, os.path.join(src, "A"), src)
+    fid, did = add_db_file(conn, f, src), add_db_file(conn, d, src)
+    cid = add_db_file(conn, child, src)
+    conn.execute("UPDATE files SET parent_id=? WHERE id IN (?, ?)", (old_parent, fid, did))
+    conn.execute("UPDATE files SET parent_id=? WHERE id=?", (did, cid))
+    conn.commit()
+    plan = Plan(ops=[Op("move", f, os.path.join(uns, "A", "f.txt"), fid),
+                     Op("move_dir", d, os.path.join(uns, "B", "Dir"), did)])
+    run_id = applier.start_run(conn, plan)
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    got = {r["id"]: r for r in conn.execute("SELECT * FROM files")}
+    assert (got[fid]["source_root"], got[fid]["rel_path"], got[fid]["parent_id"]) == (uns, r"A\f.txt", a_id)
+    assert (got[did]["source_root"], got[did]["rel_path"], got[did]["parent_id"]) == (uns, r"B\Dir", None)
+    assert (got[cid]["source_root"], got[cid]["rel_path"], got[cid]["parent_id"]) == (uns, r"B\Dir\c.txt", did)
+    assert got[cid]["path"] == os.path.join(uns, "B", "Dir", "c.txt")
+
+
+def test_move_into_group_keeps_source_root(conn, tmp_path):
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    _set_dest(conn, dest)
+    f = mk(os.path.join(src, "x", "f.txt"))
+    fid = add_db_file(conn, f, src)
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", f, os.path.join(dest, "G", "f.txt"), fid)]))
+    applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    r = conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+    assert (r["source_root"], r["rel_path"]) == (src, r"x\f.txt")

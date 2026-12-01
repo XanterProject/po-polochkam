@@ -235,6 +235,7 @@ class Hub:
             msg["error"] = error
         await self.broadcast(msg)
         await self.broadcast(self.snapshot_msg())
+        self.request_scan()  # диск изменился: дерево сверяется с ним сразу, а не через интервал
 
     # ---------- дерево и свойства ----------
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import ntpath
 import os
 from dataclasses import dataclass, field
@@ -14,7 +15,7 @@ from datetime import datetime
 from typing import Callable, Protocol
 
 from .paths import LONG_PATH_LIMIT, long_path as _long  # noqa: F401
-from .planner import Plan, unique_path
+from .planner import UNSORTED_DIR, Plan, unique_path
 
 
 
@@ -131,6 +132,7 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
             log_file.write(f"{src if src is not None else '<rmdir>'} -> {dst} | {outcome}\n")
             log_file.flush()
 
+    unsorted_root = _unsorted_root(conn)
     total = conn.execute("SELECT COUNT(*) FROM apply_ops WHERE run_id=?", (run_id,)).fetchone()[0]
     processed = total - conn.execute(
         "SELECT COUNT(*) FROM apply_ops WHERE run_id=? AND status IN ('pending','started')",
@@ -175,6 +177,7 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                         if is_dir:
                             _rewrite_descendants(conn, src, dst)
                         _detach_if_moved_out(conn, op["file_id"], dst)
+                        _rebase_if_unsorted(conn, op["file_id"], dst, is_dir, unsorted_root)
                         finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
                     except Exception as e:  # noqa: BLE001
                         conn.rollback()
@@ -242,6 +245,45 @@ def _detach_if_moved_out(conn, file_id, dst: str) -> None:
     pp = r[0].rstrip("\\") + "\\"
     if not ntpath.normcase(dst).startswith(ntpath.normcase(pp)):
         conn.execute("UPDATE files SET parent_id=NULL WHERE id=?", (file_id,))
+
+
+def _unsorted_root(conn) -> str | None:
+    """`<назначение>\\Не распределённое` из настроек (None — назначение не задано)."""
+    row = conn.execute("SELECT value FROM settings WHERE key='destination'").fetchone()
+    if row is None:
+        return None
+    try:
+        dest = json.loads(row["value"])
+    except ValueError:
+        return None
+    return ntpath.join(dest, UNSORTED_DIR) if isinstance(dest, str) and dest else None
+
+
+def _rebase_if_unsorted(conn, file_id, dst: str, is_dir: bool, unsorted_root: str | None) -> None:
+    """Элемент перенесён в «Не распределённое»: теперь он принадлежит этому корню дерева
+    (source_root, rel_path относительно него, parent_id — запись папки-родителя, если
+    известна), а потомки перенесённой папки — тоже. Иначе дерево показало бы его дважды:
+    под старым источником и в «Не распределённое». Без commit."""
+    if not unsorted_root or file_id is None:
+        return
+    root = unsorted_root.rstrip("\\")
+    if not ntpath.normcase(dst).startswith(ntpath.normcase(root) + "\\"):
+        return
+    rel = dst[len(root) + 1:]
+    parent = ntpath.dirname(dst)
+    pid = None
+    if ntpath.normcase(parent) != ntpath.normcase(root):
+        r = conn.execute("SELECT id FROM files WHERE path=? AND id<>?", (parent, file_id)).fetchone() \
+            or conn.execute("SELECT id FROM files WHERE path=? COLLATE NOCASE AND id<>?",
+                            (parent, file_id)).fetchone()
+        pid = r[0] if r else None
+    conn.execute("UPDATE files SET source_root=?, rel_path=?, parent_id=? WHERE id=?",
+                 (unsorted_root, rel, pid, file_id))
+    if is_dir:
+        np_ = dst.rstrip("\\") + "\\"
+        conn.execute("UPDATE files SET source_root=?, rel_path=? || substr(path, ?)"
+                     " WHERE substr(path, 1, ?) = ? AND id<>?",
+                     (unsorted_root, rel + "\\", len(np_) + 1, len(np_), np_, file_id))
 
 
 def _rewrite_descendants(conn, old: str, new: str) -> None:

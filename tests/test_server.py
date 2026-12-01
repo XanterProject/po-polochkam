@@ -1306,3 +1306,26 @@ def test_shell_dirsize_cancel_stops_walk_and_sends_nothing(make_client, monkeypa
         finally:
             release.set()
             ws.__exit__(None, None, None)
+
+
+def test_apply_requests_a_rescan_when_finished(make_client, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        hub = c.app.state.hub
+        ws, _ = connect(c)
+        try:
+            fid, gid = _setup_one_file(ws, src, dest)
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            recv_type(ws, "patch")
+            calls = []
+            orig = hub.request_scan
+            hub.request_scan = lambda: (calls.append(1), orig())
+            ws.send_json({"type": "apply.run", "req": 7, "token": preview_token(ws)})
+            assert recv_type(ws, "apply_result")["done"] >= 1
+            recv_type(ws, "snapshot")
+            assert calls == [1]
+        finally:
+            ws.__exit__(None, None, None)
