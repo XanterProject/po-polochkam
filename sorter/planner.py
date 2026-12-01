@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import ntpath
 import re
@@ -82,6 +83,67 @@ def _link_exists(desired: str, target: str, exists, read_link) -> bool:
         cand = f"{base} ({n}){ext}"
         n += 1
     return False
+
+
+def _order_against_moving_dirs(moves: list[Op], in_place: list[str], nrm, ndir) -> list[Op]:
+    """Порядок поверх «глубже по источнику — раньше»: операция, чьё назначение лежит
+    внутри (или на месте) исходного пути переносимой папки, выполняется ПОСЛЕ переноса
+    этой папки — иначе папка унесла бы её с собой. Противоречие (цикл) или элемент,
+    который остаётся внутри уезжающей папки, — ошибка плана, а не догадка."""
+    dir_src = {nrm(o.src): i for i, o in enumerate(moves) if o.kind == "move_dir"}
+    if not dir_src:
+        return moves
+
+    def enclosing(pn: str, inclusive: bool) -> list[int]:
+        out = [dir_src[pn]] if inclusive and pn in dir_src else []
+        t = pn
+        while True:
+            p = ndir(t)
+            if p == t:
+                return out
+            t = p
+            if t in dir_src:
+                out.append(dir_src[t])
+
+    for path in in_place:
+        hit = enclosing(nrm(path), inclusive=False)
+        if hit:
+            raise ValueError(
+                f"План невозможен: «{path}» должен остаться на месте, но папка "
+                f"«{moves[hit[0]].src}» переносится целиком. Переложите элемент или папку.")
+
+    after: dict[int, set[int]] = {}  # i -> операции, которые должны идти раньше i
+    for i, o in enumerate(moves):
+        for j in enclosing(nrm(o.dst), inclusive=True):
+            if j != i:
+                after.setdefault(i, set()).add(j)
+    if not after:
+        return moves
+    for i, o in enumerate(moves):  # потомок уходит до своей папки-предка
+        for j in enclosing(nrm(o.src), inclusive=False):
+            after.setdefault(j, set()).add(i)
+
+    indeg = {i: len(after.get(i, ())) for i in range(len(moves))}
+    users: dict[int, list[int]] = {}
+    for i, deps in after.items():
+        for j in deps:
+            users.setdefault(j, []).append(i)
+    ready = [i for i, d in indeg.items() if d == 0]
+    heapq.heapify(ready)
+    out: list[Op] = []
+    while ready:
+        i = heapq.heappop(ready)  # при прочих равных — исходный порядок
+        out.append(moves[i])
+        for u in users.get(i, ()):
+            indeg[u] -= 1
+            if indeg[u] == 0:
+                heapq.heappush(ready, u)
+    if len(out) != len(moves):
+        stuck = next(moves[i] for i, d in indeg.items() if d > 0)
+        raise ValueError(
+            f"План невозможен: перенос «{stuck.src}» → «{stuck.dst}» противоречит переносу "
+            f"папки, внутри которой он лежит. Измените раскладку.")
+    return out
 
 
 def build_plan(snap: dict, exists: Callable[[str], bool],
@@ -236,10 +298,12 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     reserved: set[str] = set()
     kept_dirs: set[str] = set()  # папки, стоящие на месте, и их предки: не rmdir
     pending_files, pending_dirs = [], []
+    in_place: list[str] = []  # элементы, которые остаются на своём месте
     for f, desired, kind in wanted:
         cur_n, want_n = nrm(f["path"]), nrm(desired)
         if cur_n == want_n or (ndir(cur_n) == ndir(want_n) and _in_place(f["path"], desired, is_dir(f))):
             reserved.add(nrm(f["path"]))
+            in_place.append(f["path"])
             if is_dir(f):
                 ancestors_into(nrm(f["path"]), kept_dirs)
         else:
@@ -286,7 +350,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
 
     # порядок: глубже по исходному пути — раньше (потомки уходят до папки-предка), затем id
     moves.sort(key=lambda o: (-depth(o.src), o.file_id))
-    n_files = sum(1 for o in moves if o.kind == "move")
+    moves = _order_against_moving_dirs(moves, in_place, nrm, ndir)
+    n_files =sum(1 for o in moves if o.kind == "move")
     to_trash = sum(1 for k in kind_of.values() if k == "trash")
     to_unsorted = sum(1 for k in kind_of.values() if k == "unsorted")
 

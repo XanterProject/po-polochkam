@@ -950,3 +950,25 @@ def test_void_child_of_trashed_folder_ends_in_unsorted_on_disk(tmp_path, conn):
     assert os.path.isfile(os.path.join(dest, UNSORTED, "F", "keep.txt"))
     assert not os.path.exists(os.path.join(dest, "!УДАЛЕНИЕ!", "F", "keep.txt"))
     assert os.path.isfile(os.path.join(dest, "!УДАЛЕНИЕ!", "F", "junk.txt"))
+
+
+def test_items_landing_inside_moving_unsorted_dir_stay_in_unsorted_on_disk(tmp_path, conn):
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    uns = os.path.join(dest, UNSORTED)
+    write(os.path.join(uns, "x", "old.txt"), "o")
+    write(os.path.join(src, "x", "y", "z", "n.txt"), "n")
+    write(os.path.join(src, "x", "y", "z", "w", "deep.txt"), "d")
+    st = State(conn)
+    st.set_settings(sources=[src], destination=dest)
+    scan(conn, [src], dest)
+    for rel in ("x", os.path.join("x", "y"), os.path.join("x", "y", "z")):
+        expand(conn, conn.execute("SELECT id FROM files WHERE path=?", (os.path.join(src, rel),)).fetchone()[0])
+    g = st.create_group("G")
+    ux = conn.execute("SELECT id FROM files WHERE path=?", (os.path.join(uns, "x"),)).fetchone()[0]
+    st.assign_files([ux], g["id"])
+    res = _apply(conn, st, str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.path.isfile(os.path.join(dest, "G", "x", "old.txt"))
+    assert os.path.isfile(os.path.join(uns, "x", "y", "z", "n.txt"))
+    assert os.path.isfile(os.path.join(uns, "x", "y", "z", "w", "deep.txt"))
+    assert not os.path.exists(os.path.join(dest, "G", "x", "y"))

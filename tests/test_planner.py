@@ -612,3 +612,46 @@ def test_void_loaded_dir_inside_placed_folder_is_a_boundary():
     assert moves == {1: DEST + "\\G\\F",
                      3: DEST + "\\Не распределённое\\F\\V\\c.txt",
                      4: DEST + "\\Не распределённое\\F\\V\\o.txt"}
+
+
+UNS = DEST + "\\Не распределённое"
+
+
+def _moving_unsorted_x(extra):
+    """«Не распределённое\\x» разложена в G; раскрытая цепочка S\\x\\y\\z — нераспределённая."""
+    ux = mk_dir(1, "x", group_id=1, root=UNS)
+    chain = [mk_dir(2, "x", loaded=True), mk_dir(3, "x\\y", parent_id=2, loaded=True),
+             mk_dir(4, "x\\y\\z", parent_id=3, loaded=True)]
+    return build_plan(mk_snap(files=[ux, *chain, *extra], groups=[mk_group(1, "G")]), nothing)
+
+
+def _moves(plan):
+    return [o for o in plan.ops if o.kind in ("move", "move_dir")]
+
+
+def test_file_landing_inside_a_moving_dir_runs_after_that_dir():
+    plan = _moving_unsorted_x([mk_file(5, "x\\y\\z\\n.txt", parent_id=4)])
+    assert _moves(plan) == [Op("move_dir", UNS + "\\x", DEST + "\\G\\x", 1),
+                            Op("move", SRC + "\\x\\y\\z\\n.txt", UNS + "\\x\\y\\z\\n.txt", 5)]
+
+
+def test_dir_landing_inside_a_moving_dir_runs_after_that_dir():
+    plan = _moving_unsorted_x([mk_dir(5, "x\\y\\z\\w", parent_id=4)])
+    assert _moves(plan) == [Op("move_dir", UNS + "\\x", DEST + "\\G\\x", 1),
+                            Op("move_dir", SRC + "\\x\\y\\z\\w", UNS + "\\x\\y\\z\\w", 5)]
+
+
+def test_order_cycle_is_refused():
+    """Элемент лежит внутри переносимой папки и должен попасть в неё же по другому пути:
+    ни один порядок не верен — план отказывается, а не угадывает."""
+    ux = mk_dir(1, "x", group_id=1, root=UNS, loaded=True)
+    odd = mk_file(2, "x\\other\\f.txt", path=UNS + "\\x\\sub\\f.txt", root=UNS, x=1, y=1)
+    with pytest.raises(ValueError, match="План"):
+        build_plan(mk_snap(files=[ux, odd], groups=[mk_group(1, "G")]), nothing)
+
+
+def test_item_staying_inside_a_moving_dir_is_refused():
+    ux = mk_dir(1, "x", group_id=1, root=UNS, loaded=True)
+    stay = mk_file(2, "x\\v.txt", root=UNS, parent_id=1, x=1, y=1)  # в пустоте: место — «Не распределённое\\x»
+    with pytest.raises(ValueError, match="v.txt"):
+        build_plan(mk_snap(files=[ux, stay], groups=[mk_group(1, "G")]), nothing)
