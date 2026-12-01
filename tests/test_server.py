@@ -1124,30 +1124,98 @@ def test_setup_logging_writes_file(monkeypatch, tmp_path):
         main_module.sys.excepthook = old_hook
 
 
+def _free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _isolate_logging(monkeypatch, tmp_path):
+    import logging
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(main_module.webbrowser, "open", lambda *a: None)
+    old = logging.getLogger().handlers[:]
+    hook = main_module.sys.excepthook
+    return old, hook
+
+
+def _restore_logging(old, hook):
+    import logging
+    for h in logging.getLogger().handlers[:]:
+        if h not in old:
+            logging.getLogger().removeHandler(h)
+            h.close()
+    main_module.sys.excepthook = hook
+
+
 def test_main_reports_port_busy_with_box(monkeypatch, tmp_path):
     import socket
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(main_module, "running_instance", lambda: False)
-    real_wait = main_module.wait_ready
-    monkeypatch.setattr(main_module, "wait_ready",
-                        lambda **k: real_wait(probe=lambda: False, timeout=5, **k))
-    monkeypatch.setattr(main_module.webbrowser, "open", lambda *a: None)
+    old, hook = _isolate_logging(monkeypatch, tmp_path)
     boxes = []
     monkeypatch.setattr(main_module, "_message_box", lambda t, ti: boxes.append(t))
-    monkeypatch.setattr(main_module, "show_error",
-                        lambda reason, path, box=None: boxes.append((reason, path)))
     s = socket.socket()
     s.bind((main_module.HOST, 0))
     s.listen(1)
-    monkeypatch.setattr(main_module, "PORT", s.getsockname()[1])
-    old = main_module.logging.getLogger().handlers[:]
+    port = s.getsockname()[1]
+    monkeypatch.setattr(main_module, "PORT", port)
+    monkeypatch.setattr(main_module, "URL", f"http://127.0.0.1:{port}/")
     try:
         assert main_module.main() == 1
     finally:
         s.close()
-        for h in main_module.logging.getLogger().handlers[:]:
-            if h not in old:
-                main_module.logging.getLogger().removeHandler(h)
-                h.close()
-    assert len(boxes) == 1 and "порт" in boxes[0][0]
-    assert boxes[0][1].endswith("server.log")
+        _restore_logging(old, hook)
+    assert len(boxes) == 1 and "Подробности" in boxes[0] and "server.log" in boxes[0]
+
+
+def test_main_timeout_box_shown_from_main_thread(monkeypatch, tmp_path):
+    import threading
+    old, hook = _isolate_logging(monkeypatch, tmp_path)
+    port = _free_port()
+    monkeypatch.setattr(main_module, "PORT", port)
+    monkeypatch.setattr(main_module, "URL", f"http://127.0.0.1:{port}/")
+    real_wait = main_module.wait_ready
+    t = [0.0]
+    # /health «не отвечает» и время бежит: таймаут срабатывает мгновенно
+    monkeypatch.setattr(main_module, "wait_ready", lambda **k: real_wait(
+        probe=lambda: False, timeout=20, clock=lambda: t[0],
+        sleep=lambda s: t.__setitem__(0, t[0] + s), cancelled=k["cancelled"]))
+    calls = []
+    monkeypatch.setattr(main_module, "_message_box",
+                        lambda text, title: calls.append((threading.current_thread(), text)))
+    try:
+        assert main_module.main() == 1
+    finally:
+        _restore_logging(old, hook)
+    assert len(calls) == 1
+    assert calls[0][0] is threading.main_thread()
+    assert "не ответил" in calls[0][1]
+
+
+def test_main_starts_and_stops_without_stdio(monkeypatch, tmp_path):
+    import threading
+    import urllib.request
+    old, hook = _isolate_logging(monkeypatch, tmp_path)
+    port = _free_port()
+    monkeypatch.setattr(main_module, "PORT", port)
+    monkeypatch.setattr(main_module, "URL", f"http://127.0.0.1:{port}/")
+    monkeypatch.setattr(main_module, "_message_box", lambda *a: pytest.fail("box shown"))
+    monkeypatch.setattr(main_module.sys, "stdout", None)
+    monkeypatch.setattr(main_module.sys, "stderr", None)
+    result = []
+    th = threading.Thread(target=lambda: result.append(main_module.main()))
+    th.start()
+    try:
+        assert main_module.wait_ready(main_module.running_instance, 15)
+        # остановка как по app.shutdown
+        main_module.logging.getLogger("sorter").info("up")
+    finally:
+        # достаём сервер через gc нельзя; шлём shutdown по WebSocket
+        from websockets.sync.client import connect
+        with connect(f"ws://127.0.0.1:{port}/ws", origin=f"http://127.0.0.1:{port}") as ws:
+            ws.send('{"type":"app.shutdown","req":1}')
+        th.join(15)
+        _restore_logging(old, hook)
+    assert result == [0]

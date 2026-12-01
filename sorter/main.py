@@ -90,13 +90,27 @@ def show_error(reason: str, path: str, box=None) -> None:
     (box or _message_box)(f"Сортировщик не запустился: {reason}. Подробности: {path}", "Сортировщик")
 
 
+class _LastError(logging.Handler):
+    """Запоминает последнее ERROR-сообщение (причина падения uvicorn)."""
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.last = ""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.last = record.getMessage()
+
+
 def main() -> int:
-    path = setup_logging()
     if running_instance():
         webbrowser.open(URL)
         return 0
-    state = {"failed": False}
+    path = setup_logging()
+    log = logging.getLogger("sorter")
+    failure: list[str] = []  # причина; окно показывает главный поток после server.run()
     stop = threading.Event()
+    last = _LastError()
+    logging.getLogger("uvicorn.error").addHandler(last)
+    code = None
     try:
         app = create_app(db_path(), web_dir(), port=PORT)
         server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, log_config=None,
@@ -107,30 +121,33 @@ def main() -> int:
             if wait_ready(cancelled=stop.is_set):
                 webbrowser.open(URL)
             elif not stop.is_set():
-                state["failed"] = True
-                logging.getLogger("sorter").error("/health не ответил за %s с", READY_TIMEOUT)
+                log.error("/health не ответил за %s с", READY_TIMEOUT)
+                failure.append(f"сервер не ответил за {int(READY_TIMEOUT)} с")
                 server.should_exit = True
-                show_error(f"сервер не ответил за {int(READY_TIMEOUT)} с", path)
 
         threading.Thread(target=watcher, daemon=True).start()
         server.run()
-        stop.set()
-        if not server.started and not state["failed"]:
-            # uvicorn при ошибке привязки порта пишет в лог и выходит без исключения
-            logging.getLogger("sorter").error("Сервер не стартовал (порт %s занят?)", PORT)
-            show_error(f"не удалось занять порт {PORT} (возможно, он занят другой программой)", path)
-            return 1
+        if not server.started and not failure:
+            failure.append(last.last or "сервер не стартовал")
+    except SystemExit as e:
+        code = e.code
+        failure.append(last.last or f"Сервер не запустился (код {code})")
+    except KeyboardInterrupt:
+        return 0
     except BaseException as e:  # noqa: BLE001 — любая ошибка старта
+        log.exception("Ошибка запуска сервера")
+        failure.append(f"{type(e).__name__}: {e}")
+    finally:
         stop.set()
-        if isinstance(e, KeyboardInterrupt):
-            return 0
-        logging.getLogger("sorter").exception("Ошибка запуска сервера")
-        reason = (f"не удалось занять порт {PORT}: {e}" if isinstance(e, OSError)
-                  else f"{type(e).__name__}: {e}" if not isinstance(e, SystemExit)
-                  else f"не удалось занять порт {PORT} (возможно, он занят другой программой)")
-        show_error(reason, path)
-        return 1
-    return 1 if state["failed"] else 0
+        logging.getLogger("uvicorn.error").removeHandler(last)
+    if not failure:
+        return 0
+    log.error("Запуск не удался: %s", failure[0])
+    if running_instance():  # порт занял другой экземпляр, пока мы стартовали
+        webbrowser.open(URL)
+        return 0
+    show_error(failure[0], path)
+    return 1
 
 
 if __name__ == "__main__":

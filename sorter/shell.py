@@ -26,7 +26,8 @@ def open_file(path: str) -> None:
 def reveal(path: str) -> None:
     path = _require_exists(path)
     # Проводник капризен: ключ и путь в кавычках — одной строкой команды.
-    subprocess.Popen(f'explorer /select,"{path}"')
+    subprocess.Popen(f'explorer /select,"{path}"', stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def properties(path: str) -> None:
