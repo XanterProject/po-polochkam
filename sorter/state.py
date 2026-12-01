@@ -16,9 +16,11 @@ DEFAULT_SETTINGS = {
     "camera": {"x": 0, "y": 0, "zoom": 1},
 }
 
-_GROUP_COLS = "id, parent_id, name, kind, x, y, color, collapsed"
-_FILE_COLS = "id, path, source_root, rel_path, name, ext, size, mtime_ns, group_id"
-_UPDATABLE_GROUP_FIELDS = {"name", "x", "y", "color", "collapsed", "parent_id"}
+_GROUP_COLS = "id, parent_id, name, kind, x, y, color, collapsed, w, h"
+_FILE_COLS = (
+    "id, path, source_root, rel_path, name, ext, size, mtime_ns, group_id, kind, parent_id, loaded, x, y"
+)
+_UPDATABLE_GROUP_FIELDS = {"name", "x", "y", "color", "collapsed", "parent_id", "w", "h"}
 
 
 class ValidationError(Exception):
@@ -31,6 +33,8 @@ def _key(name: str) -> str:
     return name.casefold()
 
 
+MIN_GROUP_W = 220
+MIN_GROUP_H = 120
 UNSORTED_NAME = "Не распределённое"
 # служебные папки в корне назначения: пользовательская группа с таким именем
 # смешала бы свои файлы с корзиной или нераспределёнными
@@ -57,7 +61,7 @@ class State:
         return [
             {
                 "id": r["id"], "parent_id": r["parent_id"], "name": r["name"], "kind": r["kind"],
-                "x": r["x"], "y": r["y"], "color": r["color"],
+                "x": r["x"], "y": r["y"], "w": r["w"], "h": r["h"], "color": r["color"],
                 "collapsed": None if r["collapsed"] is None else bool(r["collapsed"]),
                 "tags": tags.get(r["id"], []),
             }
@@ -77,7 +81,20 @@ class State:
         tags: dict = {}
         for r in self.conn.execute("SELECT file_id, tag_id FROM file_tags ORDER BY tag_id"):
             tags.setdefault(r["file_id"], []).append(r["tag_id"])
-        return [{**{k: r[k] for k in r.keys()}, "tags": tags.get(r["id"], [])} for r in rows]
+        return [
+            {**{k: r[k] for k in r.keys()}, "loaded": bool(r["loaded"]), "tags": tags.get(r["id"], [])}
+            for r in rows
+        ]
+
+    def children(self, parent_id, source_root=None) -> list:
+        """Элементы одного уровня: дети папки или элементы первого уровня (parent_id None)."""
+        sql = "SELECT id FROM files WHERE parent_id IS ?"
+        params: list = [parent_id]
+        if source_root is not None:
+            sql += " AND source_root=?"
+            params.append(source_root)
+        ids = [r["id"] for r in self.conn.execute(sql + " ORDER BY id", params)]
+        return self.file_dicts(ids)
 
     def _group(self, gid: int) -> dict:
         found = self.group_dicts("WHERE id=?", (gid,))
@@ -190,6 +207,12 @@ class State:
                 cur = self.conn.execute("SELECT parent_id FROM groups WHERE id=?", (cur,)).fetchone()["parent_id"]
         if "name" in fields or "parent_id" in fields:
             self._validate_name(new_name, new_parent, exclude_id=id)
+        for dim, minimum in (("w", MIN_GROUP_W), ("h", MIN_GROUP_H)):
+            v = fields.get(dim)
+            if dim in fields and v is not None and (
+                isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum
+            ):
+                raise ValidationError(f"Минимальный размер группы по {'ширине' if dim == 'w' else 'высоте'} — {minimum}")
         values = dict(fields)
         if "collapsed" in values and values["collapsed"] is not None:
             values["collapsed"] = int(bool(values["collapsed"]))
@@ -248,12 +271,19 @@ class State:
 
     # ---------- файлы ----------
 
-    def assign_files(self, file_ids, group_id) -> list:
+    def assign_files(self, file_ids, group_id, x=None, y=None) -> list:
+        """В группу или в панель — x, y сбрасываются; при group_id=None с x, y —
+        в пустоту полотна (каждый следующий смещён на +24 по y)."""
         file_ids = list(file_ids)
         if group_id is not None:
             self._group(group_id)
+        void = group_id is None and x is not None and y is not None
+        rows = [
+            (group_id, float(x) if void else None, float(y) + 24 * i if void else None, f)
+            for i, f in enumerate(file_ids)
+        ]
         with self.conn:
-            self.conn.executemany("UPDATE files SET group_id=? WHERE id=?", [(group_id, f) for f in file_ids])
+            self.conn.executemany("UPDATE files SET group_id=?, x=?, y=? WHERE id=?", rows)
         return self.file_dicts(file_ids)
 
     # ---------- теги ----------

@@ -1,3 +1,6 @@
+import json
+import re
+
 import pytest
 
 from sorter import db
@@ -175,14 +178,15 @@ def test_assign_files(state, add_file):
 def test_file_entity_shape(state, add_file):
     f = add_file("Report.PDF", rel="sub\\Report.PDF", size=7, mtime_ns=9)
     d = file_by_id(state.snapshot(), f)
-    assert set(d) == {"id", "path", "source_root", "rel_path", "name", "ext", "size", "mtime_ns", "group_id", "tags"}
+    assert set(d) == {"id", "path", "source_root", "rel_path", "name", "ext", "size", "mtime_ns", "group_id",
+                    "kind", "parent_id", "loaded", "x", "y", "tags"}
     assert d["size"] == 7 and d["mtime_ns"] == 9 and d["tags"] == [] and d["group_id"] is None
 
 
 def test_group_entity_shape(state):
     g = state.create_group("G", x=1.5, y=2.5)
     assert g == {"id": g["id"], "parent_id": None, "name": "G", "kind": "user",
-                 "x": 1.5, "y": 2.5, "color": None, "collapsed": None, "tags": []}
+                 "x": 1.5, "y": 2.5, "w": None, "h": None, "color": None, "collapsed": None, "tags": []}
 
 
 def test_tags_attach_and_state_persists(tmp_path):
@@ -279,3 +283,92 @@ def test_reserved_top_level_names(state, name):
     # и расформирование родителя не выносит её наверх
     with pytest.raises(ValidationError, match="зарезервировано"):
         state.disband_group(g["id"])
+
+
+# ---------- итерация 2: схема элементов ----------
+
+def _add_item(conn, name, kind="file", parent_id=None, root=r"C:\src", rel=None):
+    rel = rel or name
+    cur = conn.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, kind, parent_id) VALUES (?,?,?,?,?,?)",
+        (root + "\\" + rel, root, rel, name, kind, parent_id),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def test_schema_version_mismatch_backs_up_old_db(tmp_path):
+    import sqlite3
+    path = tmp_path / "state.db"
+    old = sqlite3.connect(str(path))
+    old.execute("CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT)")
+    old.execute("INSERT INTO files(path) VALUES ('old')")
+    old.commit()
+    old.close()
+    c = db.connect(str(path))
+    try:
+        backups = [p for p in tmp_path.iterdir() if p.name.startswith("state.db.old-")]
+        assert len(backups) == 1
+        assert re.fullmatch(r"state\.db\.old-\d{8}-\d{6}", backups[0].name)
+        old_conn = sqlite3.connect(str(backups[0]))
+        assert old_conn.execute("SELECT path FROM files").fetchone()[0] == "old"
+        old_conn.close()
+        assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+        assert json.loads(c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]) == 2
+    finally:
+        c.close()
+    # повторное открытие не создаёт новых копий
+    c = db.connect(str(path))
+    c.close()
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("state.db.old-")]) == 1
+
+
+def test_assign_to_void_sets_xy_and_group_clears_it(state, add_file):
+    a, b = add_file("a.txt"), add_file("b.txt")
+    out = state.assign_files([a, b], None, x=100.0, y=50.0)
+    by = {f["id"]: f for f in out}
+    assert (by[a]["x"], by[a]["y"]) == (100.0, 50.0)
+    assert (by[b]["x"], by[b]["y"]) == (100.0, 74.0)
+    g = state.create_group("G")
+    out = state.assign_files([a], g["id"])
+    assert out[0]["group_id"] == g["id"] and out[0]["x"] is None and out[0]["y"] is None
+    out = state.assign_files([b], None)
+    assert out[0]["group_id"] is None and out[0]["x"] is None and out[0]["y"] is None
+
+
+def test_group_width_min(state):
+    g = state.create_group("G")
+    assert g["w"] is None and g["h"] is None
+    assert state.update_group(g["id"], w=220)["w"] == 220
+    assert state.update_group(g["id"], w=400.5)["w"] == 400.5
+    with pytest.raises(ValidationError):
+        state.update_group(g["id"], w=219)
+    assert state.update_group(g["id"], h=120)["h"] == 120
+    with pytest.raises(ValidationError):
+        state.update_group(g["id"], h=119)
+    assert state.update_group(g["id"], w=None)["w"] is None
+
+
+def test_dir_item_cascade_deletes_children(conn, state):
+    d = _add_item(conn, "d", kind="dir")
+    c1 = _add_item(conn, "c1.txt", parent_id=d, rel=r"d\c1.txt")
+    other = _add_item(conn, "o.txt")
+    conn.execute("DELETE FROM files WHERE id=?", (d,))
+    conn.commit()
+    ids = {f["id"] for f in state.file_dicts()}
+    assert ids == {other}
+    assert c1 not in ids
+
+
+def test_children_by_parent(conn, state):
+    d = _add_item(conn, "d", kind="dir")
+    c1 = _add_item(conn, "c1.txt", parent_id=d, rel=r"d\c1.txt")
+    top = _add_item(conn, "t.txt")
+    foreign = _add_item(conn, "f.txt", root=r"C:\other")
+    assert {f["id"] for f in state.children(None, r"C:\src")} == {d, top}
+    assert {f["id"] for f in state.children(None, None)} == {d, top, foreign}
+    assert [f["id"] for f in state.children(d, None)] == [c1]
+    f = state.children(d, r"C:\src")[0]
+    assert f["kind"] == "file" and f["parent_id"] == d and f["loaded"] is False
+    assert f["x"] is None and f["tags"] == []
+    assert state.file_dicts([d])[0]["kind"] == "dir"
