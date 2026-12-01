@@ -1,5 +1,6 @@
 import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
+import { queueIds } from "../quizmatch.js";
 
 const file = (id, name, group_id = null, extra = {}) => ({
   id, path: "C:\\s\\" + name, source_root: "C:\\s", rel_path: name, name, ext: "", size: 1,
@@ -167,7 +168,18 @@ test("unsortedVisible: loaded levels only, placed hidden, survivors under their 
     dir(5, "Разложена", null, { loaded: true, group_id: 9 }), item(6, "внутри", 5),
     item(7, "вылет", null, { rel_path: "Пропавшая\\вылет" }), item(8, "в-пустоте", null, { x: 1, y: 2 }),
   ]));
-  assertEq(s.unsortedVisible().map((f) => f.name), ["в-открытой", "вылет", "Закрытая", "Открытая"]);
+  // без сортировки на каждой пересборке: порядок — как в дереве; по имени сортирует опрос (queueIds)
+  assertEq(s.unsortedVisible().map((f) => f.name).sort(), ["в-открытой", "вылет", "Закрытая", "Открытая"].sort());
+  assertEq(queueIds(s.unsortedVisible()).map((id) => s.file(id).name), ["в-открытой", "вылет", "Закрытая", "Открытая"]);
+  assertEq(s.unsortedVisibleCount(), 4);
+});
+
+test("unsortedVisible: tree order, no name sort on rebuild", () => {
+  const s = createStore();
+  s.applySnapshot(treeSnap([dir(1, "Я-папка", null, { loaded: true }), item(2, "а-внутри", 1), item(3, "б-файл")]));
+  // папка, её содержимое, затем файлы уровня — без пересортировки по имени
+  assertEq(s.unsortedVisible().map((f) => f.id), [1, 2, 3]);
+  assertEq(s.unsortedVisibleCount(), 3);
 });
 
 test("roots: settings sources first, then orphan source roots with items", () => {

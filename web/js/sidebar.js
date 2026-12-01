@@ -209,7 +209,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
   }
 
   function build() {
-    total = store.unsortedVisible().length;
+    total = store.unsortedVisibleCount();
     countEl.textContent = String(total);
     nodes = buildNodes();
     inner.style.height = nodes.length * ROW_H + "px";

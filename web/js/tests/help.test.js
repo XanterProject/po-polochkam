@@ -56,7 +56,7 @@ function mk(answers = {}) {
     isReady: () => true,
     stop: () => stopped++,
   };
-  const store = { files: () => [1, 2, 3], unsortedVisible: () => [1], scan: () => ({ running: false, scanned: 0 }) };
+  const store = { files: () => [1, 2, 3], unsortedVisibleCount: () => 1, scan: () => ({ running: false, scanned: 0 }) };
   const help = createHelp({ store, conn, overlayRoot: root });
   return { help, log, root, stopped: () => stopped, done: () => root.remove() };
 }

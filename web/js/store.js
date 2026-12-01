@@ -156,7 +156,8 @@ export function createStore() {
       };
       return walk(id, 0);
     },
-    // Все нераспределённые элементы на прочитанных уровнях (для опроса), по имени.
+    // Все нераспределённые элементы на прочитанных уровнях — в порядке дерева, без
+    // сортировки (кэшируется до изменения данных). По имени их сортирует опрос (queueIds).
     unsortedVisible() {
       const c = idx();
       const sig = (settings.sources || []).join("|");
@@ -170,9 +171,12 @@ export function createStore() {
         }
       };
       for (const r of this.roots()) walk(c.topBySource.get(r.key) || []);
-      list.sort(byName);
       c.visible = { sig, list };
       return list;
+    },
+    // Сколько их — для счётчиков панели и отладки (дёшево, из того же кэша).
+    unsortedVisibleCount() {
+      return this.unsortedVisible().length;
     },
     childGroups: (id) => idx().childrenByParent.get(id ?? null) || [],
     groupFiles: (id) => idx().filesByGroup.get(id) || [],

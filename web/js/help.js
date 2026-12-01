@@ -195,7 +195,7 @@ export function createHelp({ store, conn, overlayRoot = document.getElementById(
         const rows = debugRows(info, {
           connected: conn.isReady ? conn.isReady() : true,
           items: store.files().length,
-          visibleUnsorted: store.unsortedVisible().length,
+          visibleUnsorted: store.unsortedVisibleCount(),
           scan: store.scan(),
         });
         for (const [k, v] of rows) {
