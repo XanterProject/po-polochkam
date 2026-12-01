@@ -92,13 +92,18 @@ def test_main_layout(base_url, tmp_path):
 
 
 class Cdp:
-    """Минимальный клиент DevTools-протокола: evaluate + сбор ошибок консоли."""
+    """Минимальный клиент DevTools-протокола: evaluate + сбор ошибок консоли.
+
+    errors — исключения и console.error страницы; console — ВСЕ записи консоли (любой уровень, включая
+    сообщения самого браузера из домена Log: блокировки загрузок, нарушения безопасности, 404).
+    """
 
     def __init__(self, ws_url):
         from websockets.sync.client import connect as ws_connect
         self.ws = ws_connect(ws_url, max_size=None)
         self.n = 0
         self.errors = []
+        self.console = []
 
     def call(self, method, **params):
         self.n += 1
@@ -110,10 +115,37 @@ class Cdp:
                 if "error" in m:
                     raise RuntimeError(m["error"])
                 return m.get("result", {})
-            if m.get("method") == "Runtime.exceptionThrown":
-                self.errors.append(m["params"]["exceptionDetails"].get("text", "exception"))
-            elif m.get("method") == "Runtime.consoleAPICalled" and m["params"]["type"] == "error":
-                self.errors.append(" ".join(str(a.get("value", a.get("description"))) for a in m["params"]["args"]))
+            self._event(m)
+
+    def _event(self, m):
+        method = m.get("method")
+        if method == "Runtime.exceptionThrown":
+            d = m["params"]["exceptionDetails"]
+            text = d.get("text", "exception")
+            self.errors.append(text)
+            self.console.append(f"exception: {text} {d.get('exception', {}).get('description', '')}")
+        elif method == "Runtime.consoleAPICalled":
+            text = " ".join(str(a.get("value", a.get("description"))) for a in m["params"]["args"])
+            if m["params"]["type"] == "error":
+                self.errors.append(text)
+            self.console.append(f"console.{m['params']['type']}: {text}")
+        elif method == "Log.entryAdded":
+            e = m["params"]["entry"]
+            self.console.append(f"log.{e.get('level')}/{e.get('source')}: {e.get('text', '')} {e.get('url', '')}")
+
+    def drain(self, seconds=0.3):
+        """Дочитывает события, пришедшие без запроса (записи консоли после действия)."""
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                self._event(json.loads(self.ws.recv(timeout=0.05)))
+            except TimeoutError:
+                pass
+
+    def file_url_entries(self):
+        """Записи консоли, где упоминается file: (ошибка «…не имеет права загружать file:///…»)."""
+        self.drain()
+        return [c for c in self.console if "file:" in c.lower()]
 
     def eval(self, expr):
         r = self.call("Runtime.evaluate", expression=expr, awaitPromise=True, returnByValue=True)
@@ -146,6 +178,7 @@ def cdp_page(tmp_path):
         assert ws_url, "DevTools не ответил"
         cdp = Cdp(ws_url)
         cdp.call("Runtime.enable")
+        cdp.call("Log.enable")
         yield cdp
         cdp.ws.close()
     finally:

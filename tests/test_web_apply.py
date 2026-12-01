@@ -13,11 +13,11 @@ import pytest
 import uvicorn
 
 from make_fake_share import SRC_FILES, make
-from sorter import applier, db, shell as real_shell
-from sorter.planner import Op, Plan
+from sorter import shell as real_shell
 from sorter.server import create_app
-from test_web import EDGE, WEB_DIR, _click, _free_port, _wait, cdp_page  # noqa: F401  (cdp_page — фикстура)
+from test_web import EDGE, WEB_DIR, _click, _drag, _free_port, _wait, cdp_page  # noqa: F401  (cdp_page — фикстура)
 from test_web_menus import FakeShell, _key, _type
+from test_web_tree import _group_pt, _row_pt
 
 pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не найден")
 
@@ -25,9 +25,6 @@ TRASH = "!УДАЛЕНИЕ!"
 UNSORTED = "Не распределённое"
 # сканер читает только первый уровень источника (итерация 2): папки и файлы верхнего уровня
 TOP_LEVEL = len({rel.split("/")[0] for rel, _ in SRC_FILES})
-# E2E по вложенным файлам ждёт дерева в клиенте и переноса папок (план итерации 2, Task 11)
-LAZY_TREE_PENDING = pytest.mark.xfail(
-    reason="итерация 2: ленивый сканер видит только первый уровень; E2E переписывается в Task 11", strict=False)
 
 
 class PickShell(FakeShell):
@@ -148,10 +145,34 @@ def _hook_overlay(cdp):
     })()""")
 
 
-@LAZY_TREE_PENDING
+def _expand(cdp, rel):
+    """Раскрыть папку дерева (tree.expand, как стрелка в панели) и дождаться её детей в клиенте."""
+    fid = _file_ids(cdp)[rel]
+    _send(cdp, "tree.expand", file_id=fid)
+    _w(cdp, f"window.__app.store.file({fid}).loaded === true", f"раскрыта «{rel}»")
+    return fid
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _placed_state(cdp):
+    """[путь, имя группы] всех разложенных элементов, по порядку."""
+    return cdp.eval("JSON.stringify(window.__app.store.files().filter((f) => f.group_id !== null)"
+                    ".map((f) => [f.path, window.__app.store.group(f.group_id).name]).sort())")
+
+
 def test_apply_end_to_end(share, cdp_page):
+    """Дерево: папка целиком в группу; папка с вынутым файлом (файл первым, папка следом) — и конфликт имени папки
+    в назначении (« (2)», без слияния); нераскрытая нераспределённая папка — целиком в «Не распределённое»;
+    файл в пустоте — нераспределённый; ярлык. Всё проверяется НА ДИСКЕ во временном каталоге."""
     cdp = cdp_page
     src, out = share["src"], share["out"]
+    # в назначении уже есть папка «Архив\Договоры»: перенос одноимённой папки получит « (2)»
+    _write(os.path.join(out, "Архив", "Договоры", "старое.txt"), "old-archive")
     shell = PickShell()
     with run_server(share["db"], shell) as url:
         _open(cdp, url)
@@ -167,6 +188,8 @@ def test_apply_end_to_end(share, cdp_page):
         _setup_sources(cdp, shell, src, out)
         assert cdp.eval("[...document.querySelectorAll('.src-chip .chip-path')].map((e) => e.textContent)") == [src]
         assert cdp.eval("document.querySelector('.tb-dest-path').textContent") == out
+        # ленивый скан: виден только первый уровень, содержимое папок не читалось
+        assert sorted(_file_ids(cdp)) == sorted(["Договоры", "Отчёты", "Фото", "Прочее", "Мусор", "conflict.pdf"])
 
         # источник внутри назначения: ошибка сервера показывается уведомлением, список не меняется
         shell.queue.append(os.path.join(out, "внутри"))
@@ -178,7 +201,7 @@ def test_apply_end_to_end(share, cdp_page):
         _press(cdp, ".tb-add-source")
         _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent === 'Эта папка уже добавлена в источники')", "тост о дубле")
 
-        # ---- индикатор скана ----
+        # ---- индикатор скана и интервал ----
         _w(cdp, "document.querySelector('.scan-status').textContent.startsWith('Обновлено в ')", "время последнего скана")
         assert cdp.eval("document.querySelector('.scan-interval-input').value") == "10"
         cdp.eval("window.__app.store.setScan({ running: true, scanned: 12500 })")
@@ -186,7 +209,6 @@ def test_apply_end_to_end(share, cdp_page):
         assert cdp.eval("document.querySelector('.tb-apply').disabled && document.querySelector('.scan-now').disabled") is True
         cdp.eval("window.__app.store.setScan({ running: false, scanned: 10 })")
         assert cdp.eval("document.querySelector('.tb-apply').disabled") is False
-        # интервал: 500 -> 120 (зажим), мусор откатывается
         cdp.eval("(() => { const i = document.querySelector('.scan-interval-input'); i.focus(); i.select(); })()")
         _type(cdp, "500")
         _key(cdp, "Enter")
@@ -199,20 +221,39 @@ def test_apply_end_to_end(share, cdp_page):
         cdp.eval("document.activeElement.blur()")
         _settle(cdp)
 
-        # ---- раскладка: группы, файлы, корзина, ярлык ----
-        for name, parent in (("Документы", None), ("Отчёты", None), ("Фото", None)):
-            _send(cdp, "group.create", parent_id=parent, name=name, x=0 if name == "Документы" else 900, y=0)
+        # ---- группы ----
+        for name, x in (("Документы", 0), ("Отчёты", 600), ("Медиа", 1200), ("Архив", 1800)):
+            _send(cdp, "group.create", parent_id=None, name=name, x=x, y=0)
         _send(cdp, "group.create", parent_id=_gid(cdp, "Документы"), name="Договоры", x=0, y=0)
+        docs, contracts, reports, media, archive = (
+            _gid(cdp, n) for n in ("Документы", "Договоры", "Отчёты", "Медиа", "Архив"))
+
+        # ---- раскрыть папки: «Договоры» — стрелкой в панели, остальные — tree.expand ----
+        _click(cdp, *_row_pt(cdp, "Договоры", ".row-arrow"))
+        _w(cdp, "window.__app.store.files().some((f) => f.name === '2024')", "«Договоры» раскрыта стрелкой")
+        _expand(cdp, "Договоры/2024")
+        _expand(cdp, "Отчёты")
+        _expand(cdp, "Отчёты/Q1")
         ids = _file_ids(cdp)
-        assert len(ids) == 10
-        docs, contracts, reports, photos = (_gid(cdp, n) for n in ("Документы", "Договоры", "Отчёты", "Фото"))
+        assert "Фото/Лето" not in ids and "Прочее/нераспр.txt" not in ids  # нераскрытые не читались
+
+        # ---- раскладка ----
+        # папка «Фото» (нераскрытая) целиком в «Медиа» — настоящей мышью из панели
+        _drag(cdp, _row_pt(cdp, "Фото"), _group_pt(cdp, media))
+        _w(cdp, f"window.__app.store.file({ids['Фото']}).group_id === {media}", "«Фото» в «Медиа»")
+        # из папки «Договоры» вынут один файл в подгруппу, сама папка — в «Архив» (там уже есть «Договоры»)
         _send(cdp, "files.assign", file_ids=[ids["Договоры/2024/договор №1.pdf"]], group_id=contracts)
-        _send(cdp, "files.assign", file_ids=[ids["Договоры/2024/дубль.txt"], ids["Отчёты/Q1/дубль.txt"], ids["conflict.pdf"]], group_id=docs)
+        _send(cdp, "files.assign", file_ids=[ids["Договоры"]], group_id=archive)
+        # из раскрытой «Отчёты/Q1» вынут отчёт; «Q1/дубль.txt» остаётся нераспределённым
         _send(cdp, "files.assign", file_ids=[ids["Отчёты/Q1/отчёт.docx"]], group_id=reports)
-        _send(cdp, "files.assign", file_ids=[ids["Фото/Лето/фото 1.jpg"]], group_id=photos)
-        _send(cdp, "files.trash", file_ids=[ids["Мусор/старое.tmp"], ids["Мусор/подпапка/хлам.tmp"]])
+        # нераскрытая «Мусор» — в корзину целиком
+        _send(cdp, "files.trash", file_ids=[ids["Мусор"]])
+        # файл в пустоте полотна — остаётся нераспределённым
+        _send(cdp, "files.assign", file_ids=[ids["conflict.pdf"]], group_id=None, x=-600, y=900)
         _send(cdp, "link.create", target_group_id=reports, container_group_id=docs)
-        _w(cdp, "window.__app.store.links().length === 1 && window.__app.store.unsorted().length === 2", "раскладка применена на клиенте")
+        _w(cdp, f"window.__app.store.links().length === 1 && window.__app.store.file({ids['conflict.pdf']}).x === -600",
+           "раскладка применена на клиенте")
+        assert cdp.eval(f"window.__app.store.file({ids['conflict.pdf']}).group_id") is None
         _settle(cdp)
         before = _tree(src)
         assert len(before) == 10
@@ -221,14 +262,14 @@ def test_apply_end_to_end(share, cdp_page):
         _press(cdp, ".tb-apply")
         _w(cdp, "!!document.querySelector('.modal-backdrop.open .modal.danger')", "окно подтверждения")
         text = cdp.eval("document.querySelector('.modal-backdrop.open .modal-text').textContent")
+        # файлы: договор №1, отчёт, Q1/дубль (нераспр.), conflict (пустота); папки: Договоры, Фото, Мусор, Прочее
         assert text == (
-            f"Будет перемещено 10 файлов, из них 2 в {TRASH}, 2 в „{UNSORTED}“; ярлыков 1; "
-            "будет удалено пустых папок 10.\nУВЕРЕНЫ? Данное действие не обратимо."), text
+            f"Будет перемещено 4 файла и 4 папки, из них 1 в {TRASH}, 3 в „{UNSORTED}“; ярлыков 1; "
+            "будет удалено пустых папок 2.\nУВЕРЕНЫ? Данное действие не обратимо."), text
         assert cdp.eval("document.activeElement.className") == "modal-cancel"
         assert cdp.eval("document.querySelector('.modal-ok').textContent") == "Применить"
-        # Enter при фокусе не на кнопке опасное действие не подтверждает
         cdp.eval("document.activeElement.blur()")
-        _key(cdp, "Enter")
+        _key(cdp, "Enter")  # Enter при фокусе не на кнопке опасное действие не подтверждает
         cdp.eval("new Promise((r) => setTimeout(r, 300))")
         assert cdp.eval("!!document.querySelector('.modal-backdrop.open .modal.danger')") is True
         assert _tree(src) == before and not cdp.eval("!!document.querySelector('.apply-overlay')")
@@ -236,9 +277,8 @@ def test_apply_end_to_end(share, cdp_page):
         _key(cdp, "Enter")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "окно закрыто по Enter")
         assert _tree(src) == before, "диск не должен меняться"
-        assert sorted(os.listdir(out)) == ["Документы"]  # только заранее лежавший conflict.pdf
-        assert cdp.eval("document.querySelector('.tb-apply').disabled") is False  # снова доступна
-        assert cdp.eval("!!document.querySelector('.apply-overlay')") is False
+        assert sorted(os.listdir(out)) == ["Архив", "Документы"]
+        assert cdp.eval("document.querySelector('.tb-apply').disabled") is False
 
         # ---- повторно: подтверждаем ----
         _hook_overlay(cdp)
@@ -247,83 +287,101 @@ def test_apply_end_to_end(share, cdp_page):
         _press(cdp, ".modal-backdrop.open .modal-ok")
         _w(cdp, "!!document.querySelector('.apply-report')", "отчёт")
         assert cdp.eval("window.__sawOverlay") is True, "блокирующий индикатор не показывался"
-        assert cdp.eval("!!document.querySelector('.apply-overlay')") is False
         report = cdp.eval("document.querySelector('.apply-report').innerText")
         logs = os.path.join(os.path.dirname(share["db"]), "logs")
         log_text = "".join(_read(os.path.join(logs, f)) for f in sorted(os.listdir(logs))) if os.path.isdir(logs) else ""
         assert cdp.eval("document.querySelector('.report-done').textContent") == (
-            "Перемещено файлов: 10, папок: 0, ярлыков: 1, удалено папок: 10"), report + "\n" + log_text
+            "Перемещено файлов: 4, папок: 4, ярлыков: 1, удалено папок: 2"), report + "\n" + log_text
         assert cdp.eval("!!document.querySelector('.report-table')") is False  # ошибок нет
         _press(cdp, ".apply-report .modal-ok")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "отчёт закрыт")
 
         # ---- диск ----
         assert _tree(out) == sorted([
-            "Документы/Договоры/договор №1.pdf",
-            "Документы/дубль.txt", "Документы/дубль (2).txt",
-            "Документы/conflict.pdf", "Документы/conflict (2).pdf",
+            "Документы/conflict.pdf",                    # лежал заранее, не тронут
+            "Документы/Договоры/договор №1.pdf",         # вынутый файл ушёл первым
             "Документы/Отчёты.lnk",
+            "Архив/Договоры/старое.txt",                 # существующая папка не слита
+            "Архив/Договоры (2)/2024/дубль.txt",         # папка следом, с остальным, « (2)»
+            "Медиа/Фото/Лето/фото 1.jpg",                # нераскрытая папка целиком
             "Отчёты/отчёт.docx",
-            "Фото/фото 1.jpg",
             f"{TRASH}/Мусор/старое.tmp", f"{TRASH}/Мусор/подпапка/хлам.tmp",
-            f"{UNSORTED}/Прочее/нераспр.txt", f"{UNSORTED}/Прочее/вложенная/глубоко.txt",
-        ])
+            f"{UNSORTED}/Прочее/нераспр.txt", f"{UNSORTED}/Прочее/вложенная/глубоко.txt",  # нераскрытая — целиком
+            f"{UNSORTED}/Отчёты/Q1/дубль.txt",           # остаток раскрытой папки — по одному
+            f"{UNSORTED}/conflict.pdf",                  # файл из пустоты
+        ]), log_text
         j = lambda *p: os.path.join(out, *p)  # noqa: E731
         assert _read(j("Документы", "Договоры", "договор №1.pdf")) == "dogovor"
-        assert {_read(j("Документы", "дубль.txt")), _read(j("Документы", "дубль (2).txt"))} == {"dup-dogovory", "dup-otchety"}
-        assert _read(j("Документы", "conflict.pdf")) == "already-at-destination"  # не перезаписан
-        assert _read(j("Документы", "conflict (2).pdf")) == "from-source"
+        assert _read(j("Архив", "Договоры", "старое.txt")) == "old-archive"
+        assert sorted(os.listdir(j("Архив", "Договоры"))) == ["старое.txt"]
+        assert _read(j("Архив", "Договоры (2)", "2024", "дубль.txt")) == "dup-dogovory"
+        assert _read(j("Медиа", "Фото", "Лето", "фото 1.jpg")) == "foto1"
         assert _read(j("Отчёты", "отчёт.docx")) == "otchet"
-        assert _read(j(TRASH, "Мусор", "подпапка", "хлам.tmp")) == "trash2"
+        assert _read(j(UNSORTED, "Отчёты", "Q1", "дубль.txt")) == "dup-otchety"
         assert _read(j(UNSORTED, "Прочее", "вложенная", "глубоко.txt")) == "unsorted-deep"
+        assert _read(j(UNSORTED, "conflict.pdf")) == "from-source"
+        assert _read(j("Документы", "conflict.pdf")) == "already-at-destination"
+        assert _read(j(TRASH, "Мусор", "подпапка", "хлам.tmp")) == "trash2"
         lnk = j("Документы", "Отчёты.lnk")
         assert ntpath.normcase(ntpath.normpath(real_shell.read_shortcut(lnk))) == ntpath.normcase(ntpath.normpath(j("Отчёты")))
-        # пустые исходные папки удалены, корень источника на месте
+        # опустевшие «Отчёты\Q1» и «Отчёты» удалены, корень источника на месте и пуст
         assert os.path.isdir(src) and os.listdir(src) == []
 
-        # клиент обновился снимком: пути файлов теперь в назначении
-        _w(cdp, f"window.__app.store.files().every((f) => f.path.startsWith({json.dumps(out)}))", "пути в назначении")
-        assert cdp.eval("document.querySelector('.tb-apply').disabled") is False
-        assert not cdp.errors, cdp.errors
+        # клиент обновился снимком: пути разложенных элементов (и потомков папок) теперь в назначении
+        placed = "window.__app.store.files().filter((f) => f.group_id !== null)"
+        _w(cdp, f"{placed}.length > 0 && {placed}.every((f) => f.path.startsWith({json.dumps(out)}))", "пути в назначении")
+        assert cdp.eval(f"window.__app.store.file({ids['Договоры']}).path") == j("Архив", "Договоры (2)")
+        assert cdp.eval(f"window.__app.store.file({ids['Договоры/2024/дубль.txt']}).path") == j("Архив", "Договоры (2)", "2024", "дубль.txt")
 
-    # ---- закрыли и открыли программу: раскладка на месте ----
-    with run_server(share["db"], PickShell()) as url2:
-        _open(cdp, url2)
-        _w(cdp, "window.__app.store.files().length === 10", "файлы на месте")
-        _w(cdp, "!window.__app.store.scan().running", "скан закончен")
-        names = cdp.eval("window.__app.store.groups().map((g) => g.name).sort()")
-        assert names == sorted(["Документы", "Договоры", "Отчёты", "Фото", TRASH]), names
-        by_name = cdp.eval("Object.fromEntries(window.__app.store.files().map((f) => [f.name, window.__app.store.group(f.group_id) ? window.__app.store.group(f.group_id).name : null]))")
-        assert by_name["договор №1.pdf"] == "Договоры"
-        assert by_name["отчёт.docx"] == "Отчёты"
-        assert by_name["фото 1.jpg"] == "Фото"
-        assert by_name["старое.tmp"] == TRASH and by_name["хлам.tmp"] == TRASH
-        assert by_name["нераспр.txt"] is None and by_name["глубоко.txt"] is None
-        assert cdp.eval("window.__app.store.links().length") == 1
-        assert cdp.eval("window.__app.store.unsorted().length") == 2
-        assert cdp.eval("window.__app.store.files().every((f) => f.path.startsWith(" + json.dumps(out) + "))") is True
-        assert cdp.eval("window.__app.store.settings().destination") == out
-        assert cdp.eval("[...document.querySelectorAll('.src-chip .chip-path')].map((e) => e.textContent)") == [src]
-        assert cdp.eval("document.querySelectorAll('.modal-backdrop').length") == 0  # прерванного применения нет
+        # ---- повторное «Применить»: всё на месте — применять нечего, диск не меняется ----
         _settle(cdp)
-        # повторное применение: ярлык уже лежит и указывает на ту же папку — «ярлыков 0», дубль не создаётся
-        assert cdp.eval("window.__app.store.links().length") == 1
+        after = _tree(out)
         _press(cdp, ".tb-apply")
         _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent.startsWith('Применять нечего'))", "нечего применять")
         assert cdp.eval("document.querySelectorAll('.modal-backdrop').length") == 0
-        assert sorted(f for f in os.listdir(os.path.join(out, "Документы")) if f.endswith(".lnk")) == ["Отчёты.lnk"]
+        assert _tree(out) == after
         assert not cdp.errors, cdp.errors
+        assert not cdp.file_url_entries(), cdp.file_url_entries()
+        state_before = _placed_state(cdp)
+
+    # ---- закрыли и открыли программу на той же БД: раскладка на месте, пути в назначении ----
+    with run_server(share["db"], PickShell()) as url2:
+        _open(cdp, url2)
+        _settle(cdp)
+        names = cdp.eval("window.__app.store.groups().map((g) => g.name).sort()")
+        assert names == sorted(["Документы", "Договоры", "Отчёты", "Медиа", "Архив", TRASH]), names
+        state_after = _placed_state(cdp)
+        assert state_after == state_before
+        by_path = dict(json.loads(state_after))
+        assert by_path[j("Медиа", "Фото")] == "Медиа"
+        assert by_path[j("Архив", "Договоры (2)")] == "Архив"
+        assert by_path[j("Документы", "Договоры", "договор №1.pdf")] == "Договоры"
+        assert by_path[j("Отчёты", "отчёт.docx")] == "Отчёты"
+        assert by_path[j(TRASH, "Мусор")] == TRASH
+        assert cdp.eval("window.__app.store.links().length") == 1
+        assert cdp.eval("window.__app.store.settings().destination") == out
+        assert cdp.eval("[...document.querySelectorAll('.src-chip .chip-path')].map((e) => e.textContent)") == [src]
+        assert cdp.eval("document.querySelectorAll('.modal-backdrop').length") == 0  # прерванного применения нет
+        # и после перезапуска применять нечего; ярлык не дублируется
+        _press(cdp, ".tb-apply")
+        _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent.startsWith('Применять нечего'))", "нечего применять (2)")
+        assert _tree(out) == after
+        assert sorted(f for f in os.listdir(j("Документы")) if f.endswith(".lnk")) == ["Отчёты.lnk"]
+        assert not cdp.errors, cdp.errors
+        assert not cdp.file_url_entries(), cdp.file_url_entries()
 
 
-@LAZY_TREE_PENDING
 def test_apply_report_shows_failures(share, cdp_page):
-    """Файл занят другим процессом: операция failed с причиной, остальные выполняются, отчёт показывает таблицу."""
+    """Файл в раскрытой папке занят другим процессом: операция failed с причиной, остальные выполняются,
+    отчёт показывает таблицу; занятый файл и его папки остаются в источнике."""
     cdp = cdp_page
     src, out = share["src"], share["out"]
     shell = PickShell()
     with run_server(share["db"], shell) as url:
         _open(cdp, url)
         _setup_sources(cdp, shell, src, out)
+        for rel in ("Договоры", "Договоры/2024", "Отчёты", "Отчёты/Q1"):
+            _expand(cdp, rel)
         ids = _file_ids(cdp)
         _send(cdp, "group.create", parent_id=None, name="Группа", x=0, y=0)
         gid = _gid(cdp, "Группа")
@@ -335,16 +393,17 @@ def test_apply_report_shows_failures(share, cdp_page):
             _w(cdp, "!!document.querySelector('.modal-backdrop.open .modal.danger')", "подтверждение")
             _press(cdp, ".modal-backdrop.open .modal-ok")
             _w(cdp, "!!document.querySelector('.apply-report')", "отчёт")
-        assert cdp.eval("document.querySelector('.report-done').textContent").startswith("Перемещено файлов: 9, папок: 0, ярлыков: 0")
+        # файлы: отчёт, Q1/дубль, 2024/дубль (нераспр.), conflict; папки целиком: Фото, Прочее, Мусор
+        assert cdp.eval("document.querySelector('.report-done').textContent").startswith(
+            "Перемещено файлов: 4, папок: 3, ярлыков: 0"), cdp.eval("document.querySelector('.apply-report').innerText")
         assert cdp.eval("document.querySelector('.report-failed').textContent") == "Не выполнено: 1"
         assert cdp.eval("[...document.querySelectorAll('.report-table th')].map((t) => t.textContent)") == ["Откуда", "Куда", "Причина"]
         row = cdp.eval("[...document.querySelectorAll('.report-table tbody tr')].map((r) => [...r.children].map((c) => c.textContent))")
-        assert len(row) == 1 and row[0][0] == locked and row[0][1].startswith(out) and row[0][2], row
+        assert len(row) == 1 and row[0][0] == locked and row[0][1] == os.path.join(out, "Группа", "договор №1.pdf") and row[0][2], row
         assert cdp.eval("getComputedStyle(document.querySelector('.report-table')).overflowY") == "auto"
         _press(cdp, ".apply-report .modal-ok")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "отчёт закрыт")
-        assert os.path.exists(locked)  # занятый файл остался на месте
+        assert _tree(src) == ["Договоры/2024/договор №1.pdf"]  # занятый файл и его папки остались
         assert os.path.exists(os.path.join(out, "Группа", "отчёт.docx"))  # остальное выполнено
+        assert os.path.exists(os.path.join(out, UNSORTED, "Прочее", "вложенная", "глубоко.txt"))
         assert not cdp.errors, cdp.errors
-
-

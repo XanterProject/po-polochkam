@@ -11,6 +11,8 @@ import { createQuiz } from "./quiz.js";
 import { createApply } from "./apply.js";
 import { createProps } from "./props.js";
 import { createHelp } from "./help.js";
+import { blockNativeDrag } from "./nativedrag.js";
+import { showToast } from "./toast.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -77,6 +79,10 @@ const apply = createApply({
 });
 const help = createHelp({ store, conn, overlayRoot: document.getElementById("overlay-root") });
 document.getElementById("help-btn").addEventListener("click", () => help.open());
+blockNativeDrag({
+  onExternal: () => showToast("Файлы из Проводника сюда не перетаскиваются: папка-источник добавляется кнопкой «+ Источник»",
+    document.getElementById("overlay-root"), 5000, "info"),
+});
 window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply, props, help };
 
 let everConnected = false;
