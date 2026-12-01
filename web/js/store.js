@@ -36,7 +36,9 @@ export function createStore() {
     const linksByContainer = new Map();
     const byParent = new Map(); // id папки -> дети
     const topBySource = new Map(); // ключ источника -> элементы первого уровня
+    const voidItems = []; // лежат в пустоте полотна
     for (const f of maps.files.values()) {
+      if ((f.group_id ?? null) === null && f.x != null && f.y != null) voidItems.push(f);
       const k = f.group_id ?? null;
       if (!filesByGroup.has(k)) filesByGroup.set(k, []);
       filesByGroup.get(k).push(f);
@@ -63,7 +65,7 @@ export function createStore() {
     for (const arr of childrenByParent.values()) arr.sort(byName);
     for (const arr of linksByContainer.values()) arr.sort((a, b) => collator.compare(targetName(a), targetName(b)));
     return (cache = {
-      filesByGroup, childrenByParent, usage, linksByContainer, byParent, topBySource,
+      filesByGroup, childrenByParent, usage, linksByContainer, byParent, topBySource, voidItems,
       totals: new Map(), placed: new Map(), visible: null,
     });
   };
@@ -115,6 +117,8 @@ export function createStore() {
     tags: () => [...maps.tags.values()],
     links: () => [...maps.links.values()],
     unsorted: () => idx().filesByGroup.get(null) || [],
+    // Элементы «в пустоте» полотна: без группы, с x,y.
+    voidItems: () => idx().voidItems,
     // Источники дерева: из настроек, затем «осиротевшие» корни, у которых остались элементы первого уровня.
     roots() {
       const out = [];

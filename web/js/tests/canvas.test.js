@@ -1,7 +1,8 @@
 import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
 import { createCamera } from "../camera.js";
-import { createCanvas } from "../canvas.js";
+import { createCanvas, gridCss } from "../canvas.js";
+import { resizedSize, canDropGroup } from "../groupdrag.js";
 import { HEADER_H, PAD } from "../layout.js";
 
 const group = (id, name, parent_id = null, extra = {}) => ({
@@ -96,6 +97,109 @@ test("camera loaded once from first snapshot; later echoes ignored", () => {
     t.camera.set({ x: 5, y: 6, zoom: 1.5 });
     t.store.applyPatch({ settings: { camera: { x: 900, y: 900, zoom: 0.2 } } });
     assertEq(t.camera.get(), { x: 5, y: 6, zoom: 1.5 });
+  } finally {
+    t.done();
+  }
+});
+
+const frames = async (n = 2) => {
+  for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(() => r()));
+};
+const vfile = (id, name, x, y, extra = {}) => ({ ...file(id, name, null), x, y, ...extra });
+
+test("void items and folder cards render at x,y and are hit-testable", async () => {
+  const t = setup({
+    groups: [group(1, "G", null, { x: 1000, y: 1000 })],
+    files: [vfile(1, "a.txt", 300, 200, { ext: ".txt" }), vfile(2, "Папка", 300, 260, { kind: "dir" }), { ...file(3, "Вложенная", 1), kind: "dir" }],
+  });
+  try {
+    await frames();
+    const n = t.el.querySelector('.card-file[data-id="1"]');
+    assertEq([n.style.left, n.style.top, n.classList.contains("card-dir")], ["300px", "200px", false]);
+    assertEq(t.canvas.boxOf(1, "file").x, 300);
+    assertEq(t.canvas.fileAt(pt(t.camera, 305, 205)), 1);
+    assertEq(t.canvas.groupAt(pt(t.camera, 305, 205)), null);
+    const d = t.el.querySelector('.card-file[data-id="2"]');
+    assertEq([d.classList.contains("card-dir"), d.querySelector(".card-icon").textContent, d.querySelector(".ext-badge").hidden],
+      [true, "📁", true]);
+    assertEq(n.querySelector(".card-icon").hidden, true);
+    t.camera.set({ x: 0, y: 0, zoom: 0.2 }); // LOD: карточки в пустоте остаются меткой без текста
+    await frames();
+    assertEq(t.el.querySelector('.card-file[data-id="1"]').classList.contains("lod"), true);
+    assertEq(t.el.querySelector('.card-file[data-id="3"]'), null);
+  } finally {
+    t.done();
+  }
+});
+
+test("grid background follows camera", async () => {
+  assertEq(gridCss({ x: 0, y: 0, zoom: 1 }), {
+    size: "120px 120px, 120px 120px, 24px 24px, 24px 24px", position: "0px 0px", coarse: false, off: false,
+  });
+  const g = gridCss({ x: 10, y: 5, zoom: 2 });
+  assertEq([g.size.split(", ")[2], g.position], ["48px 48px", "-20px -10px"]);
+  assertEq([gridCss({ x: 0, y: 0, zoom: 0.2 }).coarse, gridCss({ x: 0, y: 0, zoom: 0.03 }).off], [true, true]);
+  const t = setup();
+  try {
+    t.camera.set({ x: 10, y: 5, zoom: 2 });
+    await frames();
+    assertEq(t.el.style.backgroundPosition.split(",")[0].trim(), "-20px -10px");
+    assertEq(t.el.classList.contains("grid"), true);
+  } finally {
+    t.done();
+  }
+});
+
+test("resizedSize clamps to minimum", () => {
+  assertEq(resizedSize("e", { w: 632, h: 100 }, 50, 999), { w: 682 });
+  assertEq(resizedSize("s", { w: 632, h: 300 }, 0, -500), { h: 120 });
+  assertEq(resizedSize("se", { w: 300, h: 200 }, -500, 30), { w: 220, h: 230 });
+});
+
+test("canDropGroup: not self, descendant, parent or trash", () => {
+  const s = createStore();
+  s.applySnapshot({
+    settings: {}, files: [], tags: [], links: [],
+    groups: [group(1, "A"), group(2, "B", 1), group(3, "C", 2), group(4, "D"), group(9, "!УДАЛЕНИЕ!", null, { kind: "trash" })],
+  });
+  const c = (a, b) => canDropGroup(s, a, b);
+  assertEq([c(1, 2), c(1, 3), c(1, 1), c(1, 4), c(4, 9), c(9, 1), c(2, 1), c(3, 4), c(3, 1), c(1, 99)],
+    [false, false, false, true, false, false, false, true, true, false]);
+});
+
+test("dblclick on a void folder card opens it in the sidebar; no new group prompt", async () => {
+  const t = setup({ groups: [group(1, "G", null, { x: 400, y: 0 })], files: [vfile(1, "П", 100, 100, { kind: "dir" }), vfile(2, "f", 100, 200), { ...file(3, "В", 1), kind: "dir" }] });
+  const opened = [];
+  t.canvas.onOpenFolder = (id) => opened.push(id);
+  try {
+    await frames();
+    const modals = document.querySelectorAll(".modal").length; // модалка прошлого теста может ещё закрываться
+    const fire = (id) => t.el.querySelector(`.card-file[data-id="${id}"]`).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    fire(1);
+    fire(2);
+    fire(3);
+    assertEq(opened, [1]);
+    assertEq(document.querySelectorAll(".modal").length, modals);
+  } finally {
+    t.done();
+  }
+});
+
+test("click on empty canvas fires onBackgroundClick; drag pans instead", () => {
+  const t = setup({ groups: [group(1, "G", null, { x: 1000, y: 1000 })] });
+  let clicks = 0;
+  t.canvas.onBackgroundClick = () => clicks++;
+  try {
+    const r = t.el.getBoundingClientRect();
+    const ev = (type, x, y) => t.el.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, buttons: 1, pointerId: 7, clientX: r.left + x, clientY: r.top + y }));
+    ev("pointerdown", 50, 50);
+    ev("pointerup", 51, 50);
+    assertEq(clicks, 1);
+    const cam = t.camera.get().x;
+    ev("pointerdown", 50, 50);
+    ev("pointermove", 150, 50);
+    ev("pointerup", 150, 50);
+    assertEq([clicks, t.camera.get().x !== cam], [1, true]);
   } finally {
     t.done();
   }

@@ -2,20 +2,37 @@
 import { handleClick } from "./selection.js";
 import { filesWord, itemsWord } from "./sidebar.js";
 import { showToast } from "./toast.js";
+import { CARD_W, CARD_H } from "./layout.js";
 
 const THRESHOLD = 4;
 const FLIGHT_MS = 220;
 
 const reducedMotion = () =>
   typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-// Откат оптимистичного переноса: только файлы, всё ещё лежащие там, куда их положила эта операция;
-// остальные поля берутся из текущего состояния, а не из устаревшего снимка.
-export function rollbackFiles(prev, gid, getFile) {
+export const VOID_STEP = 24; // сервер кладёт следующий элемент в пустоте на +24 по y
+
+// Оптимистичное положение: в группу/панель — x,y сбрасываются; в пустоту (pos) — столбиком от pos.
+export function placeFiles(prev, gid, pos) {
+  return prev.map((f, i) => ({
+    ...f, group_id: gid, x: pos ? pos.x : null, y: pos ? pos.y + VOID_STEP * i : null,
+  }));
+}
+
+// Откат оптимистичного переноса: только элементы, всё ещё лежащие там, куда их положила эта операция
+// (группа и, для пустоты, координаты); остальные поля берутся из текущего состояния, а не из снимка.
+export function rollbackFiles(prev, gid, getFile, pos = null) {
   const out = [];
-  for (const f of prev) {
+  prev.forEach((f, i) => {
     const cur = getFile(f.id);
-    if (cur && (cur.group_id ?? null) === gid) out.push({ ...cur, group_id: f.group_id ?? null });
-  }
+    if (!cur || (cur.group_id ?? null) !== gid) return;
+    const ex = pos ? pos.x : null;
+    const ey = pos ? pos.y + VOID_STEP * i : null;
+    if ((cur.x ?? null) !== ex || (cur.y ?? null) !== ey) return;
+    const back = { ...cur, group_id: f.group_id ?? null };
+    if ("x" in f || "x" in cur) back.x = f.x ?? null;
+    if ("y" in f || "y" in cur) back.y = f.y ?? null;
+    out.push(back);
+  });
   return out;
 }
 
@@ -74,10 +91,12 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     ghost.className = "drag-ghost";
     overlayRoot.appendChild(ghost);
     // источник полёта фиксируем сейчас: строка списка может быть переиспользована при обновлении
-    drag = {
-      ids: selection.ids().filter((id) => store.file(id)), ghost,
-      from: press.el.getBoundingClientRect(), clone: press.el.cloneNode(true),
-    };
+    const from = press.el.getBoundingClientRect();
+    // точка захвата внутри карточки (в экранных px): в пустоте карточка ляжет там же под курсором
+    const grab = press.source === "canvas"
+      ? { x: press.x - from.left, y: press.y - from.top }
+      : { x: (CARD_W / 2) * camera.get().zoom, y: (CARD_H / 2) * camera.get().zoom };
+    drag = { ids: selection.ids().filter((id) => store.file(id)), ghost, from, clone: press.el.cloneNode(true), grab };
     ghost.textContent = (drag.ids.some((id) => store.file(id).kind === "dir") ? itemsWord : filesWord)(drag.ids.length);
   }
 
@@ -85,8 +104,10 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     if (inRect(sidebarEl.getBoundingClientRect(), x, y)) return { type: "sidebar" };
     const r = canvasEl.getBoundingClientRect();
     if (inRect(r, x, y)) {
-      const gid = canvas.groupAt({ x: x - r.left, y: y - r.top });
+      const pt = { x: x - r.left, y: y - r.top };
+      const gid = canvas.groupAt(pt);
       if (gid !== null) return { type: "group", id: gid };
+      return { type: "void", pt }; // пустое место (или карточка в пустоте) — положить сюда
     }
     return null;
   }
@@ -119,11 +140,14 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
       return;
     }
     const target = dropTarget(e.clientX, e.clientY);
-    const { ids, from, clone, link } = drag;
+    const { ids, from, clone, link, grab } = drag;
     cleanup();
     if (!target) return;
     if (link !== undefined) {
       if (target.type === "group") dropLink(link, target, from, clone);
+    } else if (target.type === "void") {
+      const p = camera.screenToWorld({ x: target.pt.x - grab.x, y: target.pt.y - grab.y });
+      assignFiles(ids, null, "files.assign", { x: Math.round(p.x), y: Math.round(p.y) });
     } else drop(ids, target, from, clone);
   }
 
@@ -169,13 +193,16 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
   }
 
   // Оптимистично: сразу в store, на ошибке — откат и уведомление. type: files.assign | files.trash.
-  function assignFiles(ids, gid, type = "files.assign") {
-    const prev = ids.map((id) => store.file(id)).filter((f) => f && (f.group_id ?? null) !== gid);
+  // pos {x,y} при gid null — положить в пустоту полотна (иначе в панель).
+  function assignFiles(ids, gid, type = "files.assign", pos = null) {
+    const moved = (f) => (f.group_id ?? null) !== gid || (gid === null && (pos !== null || f.x != null));
+    const prev = ids.map((id) => store.file(id)).filter((f) => f && moved(f));
     if (!prev.length) return false;
-    store.applyPatch({ upsert: { files: prev.map((f) => ({ ...f, group_id: gid })) } });
+    store.applyPatch({ upsert: { files: placeFiles(prev, gid, pos) } });
     const file_ids = prev.map((f) => f.id);
-    conn.send(type, type === "files.trash" ? { file_ids } : { file_ids, group_id: gid }).catch((err) => {
-      const back = rollbackFiles(prev, gid, (id) => store.file(id));
+    const payload = type === "files.trash" ? { file_ids } : pos ? { file_ids, group_id: null, x: pos.x, y: pos.y } : { file_ids, group_id: gid };
+    conn.send(type, payload).catch((err) => {
+      const back = rollbackFiles(prev, gid, (id) => store.file(id), pos);
       if (back.length) store.applyPatch({ upsert: { files: back } });
       showToast("Не удалось перенести файлы: " + err.message, overlayRoot);
     });

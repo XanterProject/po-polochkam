@@ -1219,3 +1219,29 @@ def test_main_starts_and_stops_without_stdio(monkeypatch, tmp_path):
         th.join(15)
         _restore_logging(old, hook)
     assert result == [0]
+
+
+def test_group_update_passes_parent_and_size(client):
+    ws, _ = connect(client)
+    try:
+        ws.send_json({"type": "group.create", "req": 1, "parent_id": None, "name": "А", "x": 0, "y": 0})
+        a = recv_type(ws, "patch")["upsert"]["groups"][0]
+        ws.send_json({"type": "group.create", "req": 2, "parent_id": None, "name": "Б", "x": 0, "y": 0})
+        b = recv_type(ws, "patch")["upsert"]["groups"][0]
+        ws.send_json({"type": "group.update", "req": 3, "id": b["id"], "parent_id": a["id"]})
+        g = recv_type(ws, "patch")["upsert"]["groups"][0]
+        assert g["parent_id"] == a["id"]
+        ws.send_json({"type": "group.update", "req": 4, "id": b["id"], "parent_id": None, "x": 5, "y": 6})
+        g = recv_type(ws, "patch")["upsert"]["groups"][0]
+        assert (g["parent_id"], g["x"], g["y"]) == (None, 5, 6)
+        ws.send_json({"type": "group.update", "req": 5, "id": a["id"], "w": 400, "h": 300})
+        g = recv_type(ws, "patch")["upsert"]["groups"][0]
+        assert (g["w"], g["h"]) == (400, 300)
+        ws.send_json({"type": "group.update", "req": 6, "id": a["id"], "w": 100})
+        assert recv_type(ws, "error")["req"] == 6
+        ws.send_json({"type": "group.update", "req": 7, "id": b["id"], "parent_id": a["id"]})
+        recv_type(ws, "patch")
+        ws.send_json({"type": "group.update", "req": 8, "id": a["id"], "parent_id": b["id"]})
+        assert recv_type(ws, "error")["req"] == 8  # в свою подгруппу нельзя
+    finally:
+        ws.__exit__(None, None, None)

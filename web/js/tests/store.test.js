@@ -177,3 +177,13 @@ test("roots: settings sources first, then orphan source roots with items", () =>
   assertEq(s.roots().map((r) => r.path), [SRC, "E:\\empty", "D:\\old"]);
   assertEq(s.children(null, "D:\\old").map((f) => f.id), [1]);
 });
+
+test("voidItems: no group, x and y set", () => {
+  const s = createStore();
+  s.applySnapshot(snap({
+    files: [file(1, "a"), file(2, "b", null, { x: 10, y: 20 }), file(3, "c", 5, { x: 1, y: 1 }), file(4, "d", null, { x: 0, y: null })],
+  }));
+  assertEq(s.voidItems().map((f) => f.id), [2]);
+  s.applyPatch({ upsert: { files: [file(1, "a", null, { x: 0, y: 0 })] } });
+  assertEq(s.voidItems().map((f) => f.id).sort(), [1, 2]);
+});

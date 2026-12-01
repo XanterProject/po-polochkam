@@ -355,7 +355,7 @@ class Hub:
             g = s.create_group(m["name"], m.get("parent_id"), m.get("x", 0), m.get("y", 0))
             return P({"groups": [g]})
         if t == "group.update":
-            fields = {k: m[k] for k in ("name", "x", "y", "color", "collapsed") if k in m}
+            fields = {k: m[k] for k in ("name", "x", "y", "color", "collapsed", "parent_id", "w", "h") if k in m}
             return P({"groups": [s.update_group(m["id"], **fields)]})
         if t == "group.disband":
             p = s.disband_group(m["id"])

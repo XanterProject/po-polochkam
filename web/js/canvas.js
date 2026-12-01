@@ -1,5 +1,6 @@
 // Полотно: отрисовка только видимого (пул DOM-узлов), LOD, панорама, зум, группы.
-import { layoutGroup, visibleBoxes } from "./layout.js";
+import { layoutGroup, layoutVoid, visibleBoxes } from "./layout.js";
+import { createGroupDrag } from "./groupdrag.js";
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { fillChips } from "./tagsbar.js";
@@ -7,12 +8,25 @@ import { fillChips } from "./tagsbar.js";
 export const LOD_ZOOM = 0.35;
 const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
 const DRAG_THRESHOLD = 3;
+const GRID_CELL = 24; // клетка фона в мировых px
+const GRID_MAJOR = 5; // крупная линия каждые 5 клеток
+const GRID_MIN_PX = 8; // клетка мельче — её линии не рисуются
 const CAMERA_SAVE_MS = 1000;
 const MARGIN = 200; // запас вокруг экрана в экранных пикселях
 const POOL_MAX = 600;
 
 const keyOf = (kind, id) => kind + ":" + id;
 const extBadge = (ext) => (ext || "").replace(/^\./, "").slice(0, 5).toUpperCase();
+
+// Фон в клетку из камеры: размеры слоёв (2 крупных, 2 мелких) и сдвиг; coarse — без мелких, off — без клетки.
+const r3 = (v) => Math.round(v * 1000) / 1000 || 0; // без хвостов 16.799999… и без -0
+export function gridCss({ x, y, zoom }) {
+  const minor = r3(GRID_CELL * zoom);
+  const major = r3(GRID_CELL * GRID_MAJOR * zoom);
+  const M = `${major}px ${major}px`;
+  const m = `${minor}px ${minor}px`;
+  return { size: [M, M, m, m].join(", "), position: `${r3(-x * zoom)}px ${r3(-y * zoom)}px`, coarse: minor < GRID_MIN_PX, off: major < GRID_MIN_PX };
+}
 
 export function createCanvas(el, store, camera, conn) {
   const world = document.createElement("div");
@@ -24,8 +38,19 @@ export function createCanvas(el, store, camera, conn) {
   const rootCache = new Map(); // id -> Box (вместе с x,y, от которых посчитан)
   let index = null; // key -> Box
   const overrides = new Map(); // id -> {x,y} — оптимистичное положение при перетаскивании
+  const sizes = new Map(); // id -> {w?,h?} — оптимистичный размер при перетаскивании края
 
   const originOf = (g) => overrides.get(g.id) || g;
+  const sizeOf = (g) => {
+    const o = sizes.get(g.id);
+    return o ? { w: o.w !== undefined ? o.w : g.w, h: o.h !== undefined ? o.h : g.h } : g;
+  };
+  const rootOf = (id) => {
+    let g = store.group(id);
+    for (let n = 0; g && g.parent_id != null && n < 200; n++) g = store.group(g.parent_id);
+    return g ? g.id : id;
+  };
+  // Корни: группы верхнего уровня, затем карточки «в пустоте» (сверху при попадании).
   function ensureLayout() {
     if (roots) return roots;
     roots = [];
@@ -33,11 +58,12 @@ export function createCanvas(el, store, camera, conn) {
       const o = originOf(g);
       let b = rootCache.get(g.id);
       if (!b || b.x !== o.x || b.y !== o.y) {
-        b = layoutGroup(g.id, store, o);
+        b = layoutGroup(g.id, store, o, sizeOf);
         rootCache.set(g.id, b);
       }
       roots.push(b);
     }
+    for (const b of layoutVoid(store)) roots.push(b);
     return roots;
   }
   function ensureIndex() {
@@ -74,10 +100,12 @@ export function createCanvas(el, store, camera, conn) {
       n.innerHTML =
         '<div class="group-header"><span class="chevron" aria-hidden="true"></span>' +
         '<span class="group-name"></span><span class="group-count"></span>' +
-        '<span class="tags-slot"></span></div>';
+        '<span class="tags-slot"></span></div>' +
+        '<div class="rz rz-e" data-edge="e"></div><div class="rz rz-s" data-edge="s"></div><div class="rz rz-se" data-edge="se"></div>';
     } else if (kind === "file") {
       n.className = "card card-file";
-      n.innerHTML = '<span class="card-name"></span><span class="tags-slot"></span><span class="ext-badge"></span>';
+      n.innerHTML = '<span class="card-icon" aria-hidden="true">📁</span><span class="card-name"></span>' +
+        '<span class="tags-slot"></span><span class="ext-badge"></span>';
     } else {
       n.className = "card card-link";
       n.innerHTML = '<span class="link-arrow" aria-hidden="true">↗</span><span class="card-name"></span>';
@@ -122,20 +150,25 @@ export function createCanvas(el, store, camera, conn) {
     n.querySelector(".chevron").textContent = collapsed ? "▸" : "▾";
     fillChips(n.querySelector(".tags-slot"), tags);
   }
-  function fillFile(n, b) {
+  function fillFile(n, b, lod) {
     const f = store.file(b.id);
     if (!f) return;
     n.classList.toggle("selected", !!(api.isSelected && api.isSelected(f.id)));
     const tags = store.fileTags(f.id);
-    const sig = f.name + "|" + f.ext + "|" + tags.map((t) => t.id + ":" + t.name).join(",");
+    const dir = f.kind === "dir";
+    const sig = [f.name, f.ext, dir, !!b.void, lod, tags.map((t) => t.id + ":" + t.name).join(",")].join("|");
     if (n._sig === sig) return;
     n._sig = sig;
     n.dataset.id = f.id;
     n.title = f.name;
+    n.classList.toggle("card-dir", dir);
+    n.classList.toggle("void", !!b.void);
+    n.classList.toggle("lod", lod); // в LOD видны только карточки в пустоте — меткой без текста
+    n.querySelector(".card-icon").hidden = !dir;
     n.querySelector(".card-name").textContent = f.name;
     const badge = n.querySelector(".ext-badge");
-    badge.textContent = extBadge(f.ext);
-    badge.hidden = !f.ext;
+    badge.textContent = dir ? "" : extBadge(f.ext);
+    badge.hidden = dir || !f.ext;
     fillChips(n.querySelector(".tags-slot"), tags);
   }
   function fillLink(n, b) {
@@ -163,6 +196,7 @@ export function createCanvas(el, store, camera, conn) {
   // ---------- отрисовка ----------
   let paused = false;
   let rafId = 0;
+  let gridKey = "";
   const schedule = () => {
     if (!rafId && !paused) rafId = requestAnimationFrame(render);
   };
@@ -179,6 +213,16 @@ export function createCanvas(el, store, camera, conn) {
     const { x, y, zoom } = camera.get();
     world.style.transform = `translate(${-x * zoom}px, ${-y * zoom}px) scale(${zoom})`;
     world.style.setProperty("--z", String(zoom));
+    const gkey = x + "," + y + "," + zoom;
+    if (gkey !== gridKey) { // фон пересчитывается только при движении камеры
+      gridKey = gkey;
+      const grid = gridCss({ x, y, zoom });
+      el.classList.add("grid");
+      el.classList.toggle("grid-coarse", grid.coarse);
+      el.classList.toggle("grid-off", grid.off);
+      el.style.backgroundSize = grid.size;
+      el.style.backgroundPosition = [grid.position, grid.position, grid.position, grid.position].join(", ");
+    }
     const lod = zoom < LOD_ZOOM;
     // LOD: только рамки верхнего уровня, вглубь не обходим
     const vis = visibleBoxes(ensureLayout(), viewportRect(), lod ? 0 : Infinity);
@@ -202,7 +246,7 @@ export function createCanvas(el, store, camera, conn) {
         n._box = b;
       }
       if (b.kind === "group") fillGroup(n, b, lod);
-      else if (b.kind === "file") fillFile(n, b);
+      else if (b.kind === "file") fillFile(n, b, lod);
       else fillLink(n, b);
     }
     for (const [key, n] of active) if (!seen.has(key)) release(key, n);
@@ -236,7 +280,11 @@ export function createCanvas(el, store, camera, conn) {
     seenVersion = store.version();
     for (const [id, o] of overrides) {
       const g = store.group(id);
-      if (!g || o.done && g.x === o.x && g.y === o.y) overrides.delete(id);
+      if (!g || g.parent_id != null || o.done && g.x === o.x && g.y === o.y) overrides.delete(id);
+    }
+    for (const [id, o] of sizes) {
+      const g = store.group(id);
+      if (!g || o.done && (o.w === undefined || g.w === o.w) && (o.h === undefined || g.h === o.h)) sizes.delete(id);
     }
     linkMap = null;
     invalidateAll();
@@ -250,7 +298,7 @@ export function createCanvas(el, store, camera, conn) {
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
   // В LOD видны только корни — глубже не ищем.
-  function deepestAt(screenPt, kind) {
+  function deepestAt(screenPt, kind, excludeId = null) {
     const p = camera.screenToWorld(screenPt);
     const maxDepth = camera.get().zoom < LOD_ZOOM ? 0 : Infinity;
     const inside = (b) => p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h;
@@ -258,7 +306,7 @@ export function createCanvas(el, store, camera, conn) {
     const walk = (bs, depth) => {
       for (let i = bs.length - 1; i >= 0; i--) {
         const b = bs[i];
-        if (!inside(b)) continue;
+        if (!inside(b) || (b.kind === "group" && b.id === excludeId)) continue;
         if (b.kind === kind) found = b.id;
         if (b.kind === "group" && depth < maxDepth) walk(b.children, depth + 1);
         return;
@@ -290,28 +338,40 @@ export function createCanvas(el, store, camera, conn) {
     if (g) setCollapsed([g], !store.isCollapsed(id));
   }
 
+  const gdrag = createGroupDrag({
+    el, store, camera, conn, positions: overrides, sizes, originOf, rootOf, invalidateRoot, schedule,
+    groupAt: (pt, excludeId) => deepestAt(pt, "group", excludeId),
+    boxOf: (id) => ensureIndex().get(keyOf("group", id)) || null,
+    toggleCollapse,
+  });
+
   el.addEventListener("pointerdown", (e) => {
     if (gesture || paused) return;
     if (e.target.closest && e.target.closest(".tag-x")) return; // «×» на чипе — это клик, не жест
     const pt = localPt(e);
     if (e.button === 1) {
       e.preventDefault();
-      gesture = { type: "pan", last: pt };
+      gesture = { type: "pan", last: pt, start: pt, moved: true };
     } else if (e.button === 0) {
+      const handle = e.target.closest && e.target.closest(".rz");
       const header = isHeaderHit(e.target);
       const node = nodeOf(e.target);
-      if (header) {
-        const id = +header.parentElement.dataset.id;
-        const g = store.group(id);
-        if (!g) return;
-        gesture = { type: "group", id, top: g.parent_id == null, start: pt, origin: { ...originOf(g) }, moved: false };
+      if (handle || header) {
+        const id = +(handle || header).parentElement.dataset.id;
+        const ok = handle ? gdrag.startResize(id, handle.dataset.edge, pt) : gdrag.startMove(id, pt);
+        if (!ok) return;
+        gesture = { type: "group" };
       } else if (!node || node.classList.contains("group")) {
         // хук выделения рамкой (Shift+перетаскивание); вернул true — жест его
         if (e.shiftKey && api.onBackgroundDrag && api.onBackgroundDrag(e, pt)) return;
-        gesture = { type: "pan", last: pt };
+        gesture = { type: "pan", last: pt, start: pt, moved: false };
       } else return; // карточки — задача выделения/перетаскивания
     } else return;
-    el.setPointerCapture(e.pointerId);
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch (_) {
+      // синтетическое событие без активного указателя
+    }
     el.classList.add("grabbing");
   });
 
@@ -319,19 +379,11 @@ export function createCanvas(el, store, camera, conn) {
     if (!gesture) return;
     const pt = localPt(e);
     if (gesture.type === "pan") {
+      if (!gesture.moved && Math.hypot(pt.x - gesture.start.x, pt.y - gesture.start.y) < DRAG_THRESHOLD) return;
+      gesture.moved = true;
       camera.panBy(pt.x - gesture.last.x, pt.y - gesture.last.y);
       gesture.last = pt;
-    } else if (gesture.type === "group") {
-      const dx = pt.x - gesture.start.x;
-      const dy = pt.y - gesture.start.y;
-      if (!gesture.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-      gesture.moved = true;
-      if (!gesture.top) return; // вложенные группы двигаются только раскладкой
-      const z = camera.get().zoom;
-      overrides.set(gesture.id, { x: gesture.origin.x + dx / z, y: gesture.origin.y + dy / z });
-      invalidateRoot(gesture.id);
-      schedule();
-    }
+    } else gdrag.move(pt, { x: e.clientX, y: e.clientY });
   });
 
   function endGesture(e, cancelled) {
@@ -340,28 +392,8 @@ export function createCanvas(el, store, camera, conn) {
     gesture = null;
     el.classList.remove("grabbing");
     if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
-    if (gs.type !== "group") return;
-    if (!gs.moved) {
-      if (!cancelled) toggleCollapse(gs.id);
-      return;
-    }
-    const o = overrides.get(gs.id);
-    if (!o) return;
-    if (cancelled) {
-      overrides.delete(gs.id);
-      invalidateRoot(gs.id);
-      schedule();
-      return;
-    }
-    o.done = true;
-    const g = store.group(gs.id);
-    if (g && g.x === o.x && g.y === o.y) overrides.delete(gs.id);
-    conn.send("group.update", { id: gs.id, x: o.x, y: o.y }).catch((err) => {
-      console.warn(err.message);
-      if (overrides.get(gs.id) === o) overrides.delete(gs.id);
-      invalidateRoot(gs.id);
-      schedule();
-    });
+    if (gs.type === "group") gdrag.end(localPt(e), cancelled);
+    else if (!gs.moved && !cancelled && api.onBackgroundClick) api.onBackgroundClick(); // клик по пустому месту
   }
   el.addEventListener("pointerup", (e) => endGesture(e, false));
   el.addEventListener("pointercancel", (e) => endGesture(e, true));
@@ -375,8 +407,17 @@ export function createCanvas(el, store, camera, conn) {
   }, { passive: false });
 
   el.addEventListener("dblclick", async (e) => {
+    if (paused) return;
+    // папка в пустоте полотна — показать её в панели
+    const card = e.target.closest && e.target.closest(".card-file");
+    const fid = card ? +card.dataset.id : nodeOf(e.target) ? null : api.fileAt(localPt(e));
+    if (fid !== null && fid !== undefined) {
+      const f = store.file(fid);
+      if (f && f.kind === "dir" && (f.group_id ?? null) === null && api.onOpenFolder) api.onOpenFolder(fid);
+      return;
+    }
     // target после setPointerCapture — сам el, поэтому попадание считаем по раскладке
-    if (paused || nodeOf(e.target) || deepestAt(localPt(e), "group") !== null) return;
+    if (nodeOf(e.target) || deepestAt(localPt(e), "group") !== null) return;
     const p = camera.screenToWorld(localPt(e));
     const name = await modal.prompt("Название новой группы:", "");
     if (name === null || !name.trim()) return;
@@ -389,6 +430,8 @@ export function createCanvas(el, store, camera, conn) {
   // ---------- API для других задач ----------
   const api = {
     onBackgroundDrag: null, // (pointerEvent, localPt) => boolean — выделение рамкой
+    onBackgroundClick: null, // () => void — клик (без перетаскивания) по пустому месту
+    onOpenFolder: null, // (fileId) => void — двойной клик по папке в пустоте
     isSelected: null, // (fileId) => boolean — подсветка выделенных карточек
     groupAt: (screenPt) => deepestAt(screenPt, "group"),
     fileAt: (screenPt) => (camera.get().zoom < LOD_ZOOM ? null : deepestAt(screenPt, "file")),

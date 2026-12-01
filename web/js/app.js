@@ -42,6 +42,8 @@ const canvas = createCanvas(document.getElementById("canvas"), store, camera, co
 const selection = createSelection();
 const sidebar = createSidebar({ store, selection, conn, overlayRoot: document.getElementById("overlay-root") });
 canvas.isSelected = (id) => selection.has(id);
+canvas.onBackgroundClick = () => selection.clear();
+canvas.onOpenFolder = (id) => sidebar.reveal(id);
 selection.onChange(() => canvas.render());
 attachRubberBand({ el: document.getElementById("canvas"), canvas, camera, selection });
 bindEscape(selection);
