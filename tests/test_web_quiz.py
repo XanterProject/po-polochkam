@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from sorter import db
+from sorter import db, scanner
 from sorter.state import State
 from test_web import EDGE, _click, _mouse, _serve, _wait, cdp_page  # noqa: F401
 from test_web_menus import FakeShell, _key, _type, _w
@@ -124,15 +124,17 @@ def test_quiz_flow(env, cdp_page):
     _w(cdp, "document.querySelector('.quiz-tip.show') === null", "подсказка скрыта")
     assert _rects(cdp) == before
 
-    # ---- «Открыть» / «Свойства» ----
+    # ---- «Открыть»: оболочка; «Свойства» — окно в браузере (путь выдуманный: shell.stat не прочтёт — тост об ошибке) ----
+    shell.calls.clear()
     _click(cdp, *_center(cdp, ".quiz-open"))
-    _click(cdp, *_center(cdp, ".quiz-props"))
-    _w(cdp, "true")
     for _ in range(100):
-        if len(shell.calls) >= 2:
+        if shell.calls:
             break
         cdp.eval("new Promise((r) => setTimeout(r, 50))")
-    assert shell.calls == [("open", full), ("properties", full)], shell.calls
+    _click(cdp, *_center(cdp, ".quiz-props"))
+    _w(cdp, "!!document.querySelector('.toast')", "ошибка свойств показана тостом")
+    assert shell.calls == [("open", full)], shell.calls  # Windows-диалог больше не вызывается
+    assert cdp.eval("!!document.querySelector('.quiz.open')")
 
     # ---- «Пропустить» ----
     _click(cdp, *_center(cdp, ".quiz-skip"))
@@ -207,4 +209,113 @@ def test_quiz_flow(env, cdp_page):
     _key(cdp, "Escape")
     _w(cdp, "document.querySelectorAll('.quiz').length === 0", "закрыт по Esc")
     assert cdp.eval(world_hidden) is False
+    assert not cdp.errors, cdp.errors
+
+
+# ---------- опрос по дереву ----------
+@pytest.fixture(scope="module")
+def tree_env(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("quiztree")
+    src = tmp / "источник"
+    for rel in ("Альфа/a1.pdf", "Альфа/Глубокая/deep.pdf", "Бета/b1.txt", "root.txt"):
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    (src / "Пустая").mkdir()
+    conn = db.connect(str(tmp / "state.db"))
+    st = State(conn)
+    st.set_settings(sources=[str(src)])
+    gid = st.create_group("Цель", None, 0, 0)["id"]
+    scanner.scan(conn, [str(src)], None)
+    conn.close()
+    gen = _serve(str(tmp / "state.db"))
+    yield next(gen), str(src), gid
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+
+def test_quiz_over_tree_folder_assign_and_reveal(tree_env, cdp_page):
+    cdp = cdp_page
+    url, src, gid = tree_env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.files().length === 4 && !!document.querySelector('.vl-row')", 150)
+    # раскрываем «Альфа» в дереве: её дети тоже попадают в очередь
+    cdp.eval("""(async () => {
+      const a = window.__app; const f = a.store.files().find((x) => x.name === 'Альфа');
+      await a.sidebar.expand(f.id);
+    })()""")
+    _w(cdp, "window.__app.store.unsortedVisible().length === 6", "шесть видимых элементов")
+    _open(cdp)
+    assert _counter(cdp) == "1 / 6"
+    # по алфавиту, папки вместе с файлами
+    assert _name(cdp) == "📁 Альфа"
+    # путь папки показан (при нехватке места середина обрезается)
+    assert _q(cdp, "q.querySelector('.quiz-path').textContent").endswith("Альфа")
+    names = [_name(cdp)]
+    for _ in range(5):
+        _click(cdp, *_center(cdp, ".quiz-skip"))
+        names.append(_name(cdp))
+    assert names[:4] == ["📁 Альфа", "📁 Бета", "📁 Глубокая", "📁 Пустая"], names
+    assert set(names[4:]) == {"a1.pdf", "root.txt"}, names
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _w(cdp, "document.querySelector('.quiz-body').classList.contains('is-done')", "экран «Готово»")
+    _click(cdp, *_center(cdp, ".quiz-done-close"))
+    _w(cdp, "document.querySelectorAll('.quiz').length === 0", "закрыт")
+
+    # ---- папка уходит в группу целиком (тег -> одна папка) ----
+    aid = cdp.eval("window.__app.store.files().find((f) => f.name === 'Альфа').id")
+    cdp.eval(f"window.__app.conn.send('tag.create', {{ name: 'Цели' }}).then((r) => r)")
+    _w(cdp, "window.__app.store.tags().some((t) => t.name === 'Цели')", "тег создан")
+    tid = cdp.eval("window.__app.store.tags().find((t) => t.name === 'Цели').id")
+    cdp.eval(f"window.__app.conn.send('tag.attach', {{ tag_id: {tid}, target: 'group', ids: [{gid}] }})")
+    _w(cdp, f"window.__app.store.group({gid}).tags.includes({tid})", "тег на группе")
+    _open(cdp)
+    assert _name(cdp) == "📁 Альфа"
+    _type(cdp, "Цели")
+    _key(cdp, "Enter")
+    _w(cdp, f"window.__app.store.file({aid}).group_id === {gid}", "папка перенесена в группу")
+    # дети раскрытой «Альфа» из очереди исчезли (предок размещён); следующий — «Бета»
+    _w(cdp, "document.querySelector('.quiz-name').textContent === '📁 Бета'", "следующий — Бета")
+    assert _counter(cdp) == "2 / 6"
+
+    # ---- «Показать в папках»: закрывает опрос, раскрывает и подсвечивает ----
+    for _ in range(8):  # дети размещённой «Альфа» пропускаются молча
+        if _name(cdp) == "root.txt":
+            break
+        _click(cdp, *_center(cdp, ".quiz-skip"))
+    assert _name(cdp) == "root.txt"
+    _click(cdp, *_center(cdp, ".quiz-reveal"))
+    _w(cdp, "document.querySelectorAll('.quiz').length === 0", "опрос закрыт")
+    assert cdp.eval("document.querySelector('.world').style.display === 'none'") is False
+    _w(cdp, "!!document.querySelector('.vl-row.reveal')", "строка подсвечена")
+    assert cdp.eval("document.querySelector('.vl-row.reveal .row-name').textContent") == "root.txt"
+    assert not cdp.errors, cdp.errors
+
+
+def test_quiz_reveal_expands_collapsed_sidebar_and_folder_chain(tree_env, cdp_page):
+    cdp = cdp_page
+    url, src, gid = tree_env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.files().length >= 4 && !!document.querySelector('.vl-row')", 150)
+    # свернуть панель; открыть опрос (кнопка опроса в панели — пользуемся API) и показать «Бета»
+    cdp.eval("document.getElementById('sidebar').classList.add('collapsed')")
+    cdp.eval("window.__app.quiz.open()")
+    _w(cdp, "!!document.querySelector('.quiz.open')", "опрос открыт")
+    for _ in range(8):
+        if _name(cdp) == "📁 Бета":
+            break
+        _click(cdp, *_center(cdp, ".quiz-skip"))
+    assert _name(cdp) == "📁 Бета"
+    # «Свойства» открывают окно в браузере; Esc закрывает его, а не опрос
+    _click(cdp, *_center(cdp, ".quiz-props"))
+    _w(cdp, "!!document.querySelector('.modal.props')", "окно свойств")
+    assert cdp.eval("document.querySelector('.props-type').textContent") == "Папка"
+    _key(cdp, "Escape")
+    _w(cdp, "!document.querySelector('.modal-backdrop')", "окно свойств закрыто")
+    assert cdp.eval("!!document.querySelector('.quiz.open')") and _name(cdp) == "📁 Бета"
+    _click(cdp, *_center(cdp, ".quiz-reveal"))
+    _w(cdp, "!document.getElementById('sidebar').classList.contains('collapsed')", "панель раскрыта")
+    _w(cdp, "document.querySelector('.vl-row.reveal .row-name') && document.querySelector('.vl-row.reveal .row-name').textContent === 'Бета'", "Бета подсвечена")
     assert not cdp.errors, cdp.errors

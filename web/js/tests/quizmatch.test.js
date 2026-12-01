@@ -1,6 +1,6 @@
 import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
-import { suggest, resolve, middleEllipsis } from "../quizmatch.js";
+import { suggest, resolve, middleEllipsis, queueIds, itemTitle } from "../quizmatch.js";
 
 const g = (id, name, tags = [], parent_id = null, kind = "user") => ({
   id, parent_id, name, kind, x: 0, y: 0, color: null, collapsed: null, tags,
@@ -69,4 +69,20 @@ test("quizmatch middleEllipsis: keeps both ends, fits limit", () => {
   assertEq(r.includes("…"), true);
   assertEq(r.startsWith("0123"), true);
   assertEq(r.endsWith("ghij"), true);
+});
+
+test("quizmatch queueIds: alphabetical ru-numeric, folders included, input untouched", () => {
+  const items = [
+    { id: 1, name: "файл10", kind: "file" },
+    { id: 2, name: "Папка", kind: "dir" },
+    { id: 3, name: "файл2", kind: "file" },
+    { id: 4, name: "Альфа", kind: "file" },
+  ];
+  assertEq(queueIds(items), [4, 2, 3, 1]);
+  assertEq(items.map((x) => x.id), [1, 2, 3, 4]);
+});
+
+test("quizmatch itemTitle: folder gets the folder mark", () => {
+  assertEq(itemTitle({ name: "Папка", kind: "dir" }), "📁 Папка");
+  assertEq(itemTitle({ name: "a.pdf", kind: "file" }), "a.pdf");
 });

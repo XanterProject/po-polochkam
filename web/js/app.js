@@ -67,7 +67,7 @@ attachContextMenus({
 });
 createTagsBar({ el: document.getElementById("tagsbar"), store, conn, overlayRoot: document.getElementById("overlay-root") });
 attachChipDetach({ canvasEl: document.getElementById("canvas"), conn, overlayRoot: document.getElementById("overlay-root") });
-const quiz = createQuiz({ store, conn, canvas, assignFiles: dnd.assignFiles });
+const quiz = createQuiz({ store, conn, canvas, assignFiles: dnd.assignFiles, props, sidebar });
 document.getElementById("quiz-btn").addEventListener("click", () => quiz.open());
 const apply = createApply({
   store, conn,

@@ -320,6 +320,10 @@ export function createSidebar({ store, selection, conn = null, root = document, 
   async function reveal(fileId) {
     let f = store.file(fileId);
     if (!f || store.isPlaced(fileId)) return false;
+    if (side.classList.contains("collapsed")) {
+      side.classList.remove("collapsed");
+      toggle.setAttribute("aria-expanded", "true");
+    }
     const chain = [];
     for (let p = f.parent_id; p != null; ) {
       const pf = store.file(p);

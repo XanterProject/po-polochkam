@@ -45,3 +45,11 @@ export function middleEllipsis(text, fits) {
   }
   return cut(lo);
 }
+
+// Очередь опроса: id элементов по алфавиту (ru, числа по значению); папки тоже. Вход не меняется.
+export function queueIds(items) {
+  return items.slice().sort((a, b) => collator.compare(a.name, b.name)).map((f) => f.id);
+}
+
+// Заголовок карточки: у папки впереди «📁».
+export const itemTitle = (f) => (f.kind === "dir" ? "📁 " : "") + f.name;

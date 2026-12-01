@@ -1,9 +1,8 @@
 // Режим опроса: полноэкранный слой, файлы по очереди, тег -> папка. Прогресс не сохраняется.
-import { suggest, resolve, middleEllipsis } from "./quizmatch.js";
+import { suggest, resolve, middleEllipsis, queueIds, itemTitle } from "./quizmatch.js";
 import { buildGroupPaths } from "./modal.js";
 import { showToast } from "./toast.js";
 
-const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function animMs() {
@@ -41,12 +40,12 @@ function untilStore(store, cond, ms = 3000) {
 }
 
 // assignFiles — оптимистичный перенос из dnd.js (с откатом и тостом).
-export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = document.getElementById("overlay-root") }) {
+export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, overlayRoot = document.getElementById("overlay-root") }) {
   let closeCurrent = null; // функция закрытия открытого опроса (null — закрыт)
 
   function open() {
     if (closeCurrent) return;
-    const queue = store.unsorted().slice().sort((a, b) => collator.compare(a.name, b.name)).map((f) => f.id);
+    const queue = queueIds(store.unsortedVisible());
     const N = queue.length;
     let idx = 0;
     let busy = false; // идёт tag.create — повторный Enter игнорируется
@@ -76,8 +75,9 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
     const actions = el("div", "quiz-actions");
     const openBtn = btn("quiz-open", "Открыть");
     const propsBtn = btn("quiz-props", "Свойства");
+    const revealBtn = btn("quiz-reveal", "Показать в папках");
     const skipBtn = btn("quiz-skip", "Пропустить");
-    actions.append(openBtn, propsBtn, skipBtn);
+    actions.append(openBtn, propsBtn, revealBtn, skipBtn);
     const tagRow = el("div", "quiz-tagrow");
     const input = el("input", "quiz-input");
     input.type = "text";
@@ -135,7 +135,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
       // файл ушёл/распределён в другом месте — пропускаем молча
       while (idx < N) {
         const f = store.file(queue[idx]);
-        if (f && (f.group_id ?? null) === null) break;
+        if (f && !store.isPlaced(f.id)) break;
         idx++;
       }
       const f = current();
@@ -148,7 +148,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
       }
       counter.hidden = false;
       counter.textContent = `${idx + 1} / ${N}`;
-      nameEl.textContent = f.name;
+      nameEl.textContent = itemTitle(f);
       fullPath = f.path;
       fitPath();
       chipsEl._sig = null;
@@ -272,6 +272,8 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
     // ---------- клавиши ----------
     const isBtn = (t) => t && t.tagName === "BUTTON" && root.contains(t);
     function onKey(e) {
+      // поверх опроса открыто окно (свойства) — клавиши принадлежат ему
+      if (document.querySelector(".modal-backdrop.open")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -332,7 +334,17 @@ export function createQuiz({ store, conn, canvas, assignFiles, overlayRoot = doc
       if (f) conn.send(type, { file_id: f.id }).catch(toast);
     };
     openBtn.addEventListener("click", shell("shell.open"));
-    propsBtn.addEventListener("click", shell("shell.properties"));
+    propsBtn.addEventListener("click", () => {
+      const f = current();
+      if (f && props) props.open(f.id);
+    });
+    revealBtn.addEventListener("click", () => {
+      const f = current();
+      if (!f) return;
+      const id = f.id;
+      close();
+      if (sidebar) sidebar.reveal(id);
+    });
     skipBtn.addEventListener("click", () => {
       if (!current()) return;
       idx++;
