@@ -80,6 +80,7 @@ class ApplyResult:
     failed: list[dict] = field(default_factory=list)
     removed_dirs: list[str] = field(default_factory=list)
     moved: int = 0
+    moved_dirs: int = 0
     links: int = 0
 
 
@@ -180,10 +181,10 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                         moved = True
                     try:
                         # строка с путём dst устарела: наш файл теперь там
-                        conn.execute("DELETE FROM files WHERE path=? AND id IS NOT ?",
-                                     (dst, op["file_id"]))
+                        _delete_stale(conn, "path=? AND id IS NOT ?", (dst, op["file_id"]))
                         if is_dir:
                             _rewrite_descendants(conn, src, dst)
+                        _detach_if_moved_out(conn, op["file_id"], dst)
                         finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
                     except Exception as e:  # noqa: BLE001
                         conn.rollback()
@@ -214,8 +215,13 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
             except Exception as e:  # noqa: BLE001 — по контракту любая ошибка = failed
                 msg = str(e) or type(e).__name__
                 conn.rollback()
-                finish("failed", error=msg)
-                log(src, dst, f"ERROR: {msg}")
+                if moved:  # переименование уже случилось: failed писать нельзя
+                    note = f"перемещён, БД не обновлена: {msg}"
+                    finish("done", error=note)
+                    log(src, dst, f"OK ({note})")
+                else:
+                    finish("failed", error=msg)
+                    log(src, dst, f"ERROR: {msg}")
             processed += 1
             if on_progress:
                 on_progress(processed, total)
@@ -227,6 +233,27 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
     return _result(conn, run_id)
 
 
+def _delete_stale(conn, cond: str, params: tuple) -> None:
+    """Удаляет устаревшие строки files по условию. Живых детей удаляемых строк (они лежат
+    в другом месте и сами не удаляются) сначала открепляет: иначе ON DELETE CASCADE по
+    parent_id снёс бы их записи и раскладку. Без commit."""
+    conn.execute(f"UPDATE files SET parent_id=NULL WHERE parent_id IN "
+                 f"(SELECT id FROM files WHERE {cond}) AND id NOT IN "
+                 f"(SELECT id FROM files WHERE {cond})", params + params)
+    conn.execute(f"DELETE FROM files WHERE {cond}", params)
+
+
+def _detach_if_moved_out(conn, file_id, dst: str) -> None:
+    """Элемент перенесён вне пути своего родителя -> он больше не принадлежит дереву источника."""
+    r = conn.execute("SELECT p.path FROM files f JOIN files p ON p.id=f.parent_id WHERE f.id=?",
+                     (file_id,)).fetchone()
+    if r is None:
+        return
+    pp = r[0].rstrip("\\") + "\\"
+    if not ntpath.normcase(dst).startswith(ntpath.normcase(pp)):
+        conn.execute("UPDATE files SET parent_id=NULL WHERE id=?", (file_id,))
+
+
 def _rewrite_descendants(conn, old: str, new: str) -> None:
     """После переноса папки: записи под old переезжают под new (parent_id/rel_path не меняются).
 
@@ -235,8 +262,7 @@ def _rewrite_descendants(conn, old: str, new: str) -> None:
     Вызывается внутри транзакции операции; без commit.
     """
     op, np_ = old.rstrip("\\") + "\\", new.rstrip("\\") + "\\"
-    conn.execute("DELETE FROM files WHERE substr(path, 1, ?) = ?"
-                 " AND substr(path, 1, ?) IS NOT ?", (len(np_), np_, len(op), op))
+    _delete_stale(conn, "substr(path, 1, ?) = ?", (len(np_), np_))
     conn.execute("UPDATE files SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
                  (np_, len(op) + 1, len(op), op))
 
@@ -250,5 +276,6 @@ def _result(conn, run_id: int) -> ApplyResult:
                 for r in rows if r["status"] == "failed"],
         removed_dirs=[r["dst"] for r in rows if r["kind"] == "rmdir" and r["status"] == "done"],
         moved=sum(1 for r in rows if r["kind"] == "move" and r["status"] == "done"),
+        moved_dirs=sum(1 for r in rows if r["kind"] == "move_dir" and r["status"] == "done"),
         links=sum(1 for r in rows if r["kind"] == "shortcut" and r["status"] == "done"),
     )

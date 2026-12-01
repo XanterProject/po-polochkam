@@ -464,3 +464,124 @@ def test_move_dir_stale_rows_at_new_paths_do_not_abort(conn, tmp_path):
     assert row(conn, did)["path"] == target and row(conn, aid)["path"] == target + "\\a.txt"
     for stale in (s_dir, s_file):
         assert conn.execute("SELECT 1 FROM files WHERE id=?", (stale,)).fetchone() is None
+
+
+def test_descendant_in_other_group_goes_first_dir_follows(conn, state, tmp_path):
+    """Review Focus 1 на уровне исполнителя (настоящий build_plan)."""
+    from sorter.planner import build_plan
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    x = str(src / "X")
+    mk(x + "\\a.txt")
+    mk(x + "\\b.txt")
+    mk(x + "\\sub\\c.txt")
+    xid = add_db_dir(conn, x, str(src))
+    aid = add_db_child(conn, x + "\\a.txt", str(src), xid)
+    bid = add_db_child(conn, x + "\\b.txt", str(src), xid)
+    sid = add_db_child(conn, x + "\\sub", str(src), xid, "dir")
+    cid = add_db_child(conn, x + "\\sub\\c.txt", str(src), sid)
+    state.set_settings(destination=str(dest))
+    ga, gb = state.create_group("A")["id"], state.create_group("B")["id"]
+    state.assign_files([xid], ga)
+    state.assign_files([bid], gb)
+    plan = build_plan(state.snapshot(), os.path.exists)
+    run_id = applier.start_run(conn, plan)
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.path.exists(str(dest / "B" / "b.txt"))
+    assert os.path.exists(str(dest / "A" / "X" / "a.txt"))
+    assert os.path.exists(str(dest / "A" / "X" / "sub" / "c.txt"))
+    assert not os.path.exists(str(dest / "A" / "X" / "b.txt")) and not os.path.exists(x)
+    assert row(conn, bid)["path"] == str(dest / "B" / "b.txt")
+    assert row(conn, xid)["path"] == str(dest / "A" / "X")
+    assert row(conn, aid)["path"] == str(dest / "A" / "X" / "a.txt")
+    assert row(conn, sid)["path"] == str(dest / "A" / "X" / "sub")
+    assert row(conn, cid)["path"] == str(dest / "A" / "X" / "sub" / "c.txt")
+    assert conn.execute("SELECT parent_id FROM files WHERE id=?", (bid,)).fetchone()[0] is None
+    assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 5
+
+
+def test_moved_out_file_is_detached_from_old_parent(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    x = str(src / "X")
+    mk(x + "\\f.txt")
+    mk(x + "\\g.txt")
+    xid = add_db_dir(conn, x, str(src))
+    f = add_db_child(conn, x + "\\f.txt", str(src), xid)
+    g = add_db_child(conn, x + "\\g.txt", str(src), xid)
+    plan = Plan(ops=[Op("move", x + "\\f.txt", str(dst / "H" / "f.txt"), f),
+                     Op("move", x + "\\g.txt", x + "\\g (2).txt", g)])
+    run_id = applier.start_run(conn, plan)
+    applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    pid = lambda i: conn.execute("SELECT parent_id FROM files WHERE id=?", (i,)).fetchone()[0]
+    assert pid(f) is None       # ушёл из X
+    assert pid(g) == xid        # остался внутри X
+
+
+def test_stale_dir_row_delete_does_not_cascade_to_live_records(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    x = str(src / "X")
+    mk(x + "\\f.txt")
+    xid = add_db_dir(conn, x, str(src))
+    f = add_db_child(conn, x + "\\f.txt", str(src), xid)
+    # f ранее ушёл в H, но (старая БД) всё ещё числится ребёнком X
+    h = str(dst / "H" / "f.txt")
+    mk(h)
+    conn.execute("UPDATE files SET path=?, name='f.txt' WHERE id=?", (h, f))
+    conn.commit()
+    # другая папка Y переезжает на путь, где в БД устарела строка X-подобной папки
+    y = str(src / "Y")
+    mk(y + "\\k.txt")
+    yid = add_db_dir(conn, y, str(src))
+    target = str(dst / "Z")
+    stale = conn.execute("INSERT INTO files(path, source_root, rel_path, name, kind) "
+                         "VALUES (?,?,?,?, 'dir')", (target, str(dst), "Z", "Z")).lastrowid
+    conn.execute("UPDATE files SET parent_id=? WHERE id=?", (stale, f))  # живой ребёнок устаревшей
+    conn.commit()
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", y, target, yid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    assert conn.execute("SELECT 1 FROM files WHERE id=?", (stale,)).fetchone() is None
+    live = conn.execute("SELECT path, parent_id FROM files WHERE id=?", (f,)).fetchone()
+    assert live is not None and live["path"] == h and live["parent_id"] is None
+
+
+def test_prefix_rewrite_respects_separator(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d, d2 = str(src / "proj"), str(src / "proj2")
+    mk(d + "\\a.txt")
+    mk(d2 + "\\b.txt")
+    did = add_db_dir(conn, d, str(src))
+    oid = add_db_dir(conn, d2, str(src))
+    bid = add_db_child(conn, d2 + "\\b.txt", str(src), oid)
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, str(dst / "proj"), did)]))
+    applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert row(conn, oid)["path"] == d2 and row(conn, bid)["path"] == d2 + "\\b.txt"
+
+
+def test_moved_dirs_counted_separately(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    mk(str(src / "D" / "a.txt"))
+    p = mk(str(src / "f.txt"))
+    did = add_db_dir(conn, str(src / "D"), str(src))
+    fid = add_db_file(conn, p, str(src))
+    plan = Plan(ops=[Op("move_dir", str(src / "D"), str(dst / "D"), did),
+                     Op("move", p, str(dst / "f.txt"), fid)])
+    run_id = applier.start_run(conn, plan)
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.moved == 1 and res.moved_dirs == 1
+
+
+def test_error_after_rename_never_marks_failed(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", p, str(dst / "a.txt"), fid)]))
+    import sorter.applier as ap
+    orig = ap._detach_if_moved_out
+    ap._detach_if_moved_out = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    finally:
+        ap._detach_if_moved_out = orig
+    assert res.failed == [] and res.done == 1
+    assert ops_status(conn, run_id) == ["done"]
