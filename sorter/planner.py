@@ -141,6 +141,11 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     def placed(f: dict) -> bool:
         return f["group_id"] is not None and f["group_id"] in groups
 
+    def void(f: dict) -> bool:
+        """Элемент в пустоте полотна: разложен явно (в «Не распределённое»), не едет
+        вместе с разложенной папкой-предком и сам — граница для своего содержимого."""
+        return not placed(f) and f.get("x") is not None and f.get("y") is not None
+
     dest_key = nrm(dest).rstrip("\\")
 
     def holds_dest(f: dict) -> bool:
@@ -157,9 +162,12 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
 
     # «внутри разложенной папки»: предок по цепочке parent_id или по префиксу пути разложен
     placed_dir_paths = {nrm(f["path"]) for f in items if container(f)}
+    void_dir_paths = {nrm(f["path"]) for f in items if is_dir(f) and void(f)}
     chain_memo: dict[int, bool] = {}  # id -> «сам разложен или внутри разложенного»
 
     def inside_by_chain(f: dict) -> bool:
+        if void(f):
+            return False
         path: list[int] = []
         cur = by_id.get(f.get("parent_id"))
         result = False
@@ -173,6 +181,9 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
             if container(cur):
                 result = chain_memo[cid] = True
                 break
+            if void(cur):  # предок в пустоте: дальше вверх не смотрим
+                result = chain_memo[cid] = False
+                break
             path.append(cid)
             cur = by_id.get(cur.get("parent_id"))
         for cid in path:
@@ -182,7 +193,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     path_memo: dict[str, bool] = {}  # папка -> «она или её предок разложены»
 
     def inside_by_path(f: dict) -> bool:
-        if not placed_dir_paths:
+        if not placed_dir_paths or void(f):
             return False
         t = ndir(nrm(f["path"]))
         seen: list[str] = []
@@ -194,6 +205,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
             if t in placed_dir_paths:
                 res = True
                 break
+            if t in void_dir_paths:
+                break  # папка в пустоте — граница
             seen.append(t)
             parent = ndir(t)
             if parent == t:

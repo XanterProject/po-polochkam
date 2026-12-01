@@ -932,3 +932,21 @@ def test_unplaced_applied_item_removed_only_when_confirmed_gone(tmp_path, conn):
     r = scan(conn, [src], dest)
     assert r.removed == [ids[0]]
     assert item(conn, "Proj")["id"] == ids[1]
+
+
+def test_void_child_of_trashed_folder_ends_in_unsorted_on_disk(tmp_path, conn):
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    write(os.path.join(src, "F", "keep.txt"), "k")
+    write(os.path.join(src, "F", "junk.txt"), "j")
+    os.makedirs(dest)
+    st = State(conn)
+    st.set_settings(sources=[src], destination=dest)
+    scan(conn, [src], dest)
+    expand_name(conn, "F")
+    st.assign_files([item_id(conn, "keep.txt")], None, 100, 100)
+    st.assign_files([item_id(conn, "F")], st.trash_group_id())
+    res = _apply(conn, st, str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.path.isfile(os.path.join(dest, UNSORTED, "F", "keep.txt"))
+    assert not os.path.exists(os.path.join(dest, "!УДАЛЕНИЕ!", "F", "keep.txt"))
+    assert os.path.isfile(os.path.join(dest, "!УДАЛЕНИЕ!", "F", "junk.txt"))

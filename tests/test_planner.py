@@ -355,8 +355,10 @@ def test_children_of_placed_dir_not_planned_separately():
     snap = mk_snap(files=[d, f, sub, deep, void, trash_d, tchild],
                    groups=[mk_group(1, "G"), mk_group(2, "!УДАЛЕНИЕ!", kind="trash")])
     plan = build_plan(snap, nothing)
+    # элемент в пустоте не едет с папкой: он явно отправлен в «Не распределённое»
     assert sorted((o.kind, o.file_id) for o in plan.ops if o.kind != "rmdir") == [
-        ("move_dir", 1), ("move_dir", 6)]
+        ("move", 5), ("move_dir", 1), ("move_dir", 6)]
+    assert plan.ops[0] == Op("move", SRC + "\\a\\v.pdf", DEST + "\\Не распределённое\\a\\v.pdf", 5)
     assert ops_of(plan, "rmdir") == []  # всё внутри переносимых целиком папок, корень не удаляется
 
 
@@ -580,3 +582,33 @@ def test_file_does_not_take_path_that_other_moves_need_as_folder():
             if o.kind == "move"}
     assert dsts == {3: "D:\\Dest\\Не распределённое\\sub\\a.txt",
                     1: "D:\\Dest\\Не распределённое\\sub (2)"}
+
+
+# ---------- финальное ревью итерации 2 ----------
+
+def test_void_child_of_trashed_folder_goes_to_unsorted_not_trash():
+    """keep.txt вынесен в пустоту полотна из раскрытой папки F, F — в корзину:
+    keep.txt уходит в «Не распределённое» (раньше папки), а не едет с F."""
+    trash = mk_group(1, "!УДАЛЕНИЕ!", kind="trash")
+    f = mk_file(1, "F", group_id=1, kind="dir", loaded=True)
+    keep = mk_file(2, "F\\keep.txt", parent_id=1, x=100, y=100)
+    junk = mk_file(3, "F\\junk.txt", parent_id=1)
+    ops = build_plan(mk_snap(files=[f, keep, junk], groups=[trash]), nothing).ops
+    moves = [o for o in ops if o.kind in ("move", "move_dir")]
+    assert moves == [Op("move", SRC + "\\F\\keep.txt", DEST + "\\Не распределённое\\F\\keep.txt", 2),
+                     Op("move_dir", SRC + "\\F", DEST + "\\!УДАЛЕНИЕ!\\F", 1)]
+
+
+def test_void_loaded_dir_inside_placed_folder_is_a_boundary():
+    """Раскрытая папка V в пустоте внутри разложенной F: её неразложенное содержимое
+    планируется само (в «Не распределённое»), а не едет с F — по цепочке и по пути."""
+    g = mk_group(1, "G")
+    f = mk_file(1, "F", group_id=1, kind="dir", loaded=True)
+    v = mk_file(2, "F\\V", parent_id=1, kind="dir", loaded=True, x=5, y=5)
+    c = mk_file(3, "F\\V\\c.txt", parent_id=2)
+    orphan = mk_file(4, "F\\V\\o.txt", parent_id=None)  # только по пути
+    moves = {o.file_id: o.dst for o in build_plan(mk_snap(files=[f, v, c, orphan], groups=[g]), nothing).ops
+             if o.kind in ("move", "move_dir")}
+    assert moves == {1: DEST + "\\G\\F",
+                     3: DEST + "\\Не распределённое\\F\\V\\c.txt",
+                     4: DEST + "\\Не распределённое\\F\\V\\o.txt"}
