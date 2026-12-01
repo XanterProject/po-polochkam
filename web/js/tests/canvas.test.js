@@ -3,6 +3,7 @@ import { createStore } from "../store.js";
 import { createCamera } from "../camera.js";
 import { createCanvas, gridCss } from "../canvas.js";
 import { resizedSize, canDropGroup } from "../groupdrag.js";
+import { buildVoidIndex } from "../voidindex.js";
 import { HEADER_H, PAD } from "../layout.js";
 
 const group = (id, name, parent_id = null, extra = {}) => ({
@@ -123,9 +124,10 @@ test("void items and folder cards render at x,y and are hit-testable", async () 
     assertEq([d.classList.contains("card-dir"), d.querySelector(".card-icon").textContent, d.querySelector(".ext-badge").hidden],
       [true, "📁", true]);
     assertEq(n.querySelector(".card-icon").hidden, true);
-    t.camera.set({ x: 0, y: 0, zoom: 0.2 }); // LOD: карточки в пустоте остаются меткой без текста
+    t.camera.set({ x: 0, y: 0, zoom: 0.2 }); // LOD: карточки в пустоте — скоплением без текста
     await frames();
-    assertEq(t.el.querySelector('.card-file[data-id="1"]').classList.contains("lod"), true);
+    assertEq(t.el.querySelector('.card-file[data-id="1"]'), null);
+    assertEq(t.el.querySelectorAll(".void-cluster").length, 1);
     assertEq(t.el.querySelector('.card-file[data-id="3"]'), null);
   } finally {
     t.done();
@@ -203,4 +205,68 @@ test("click on empty canvas fires onBackgroundClick; drag pans instead", () => {
   } finally {
     t.done();
   }
+});
+
+const manyVoid = (n, y0 = 2000) =>
+  Array.from({ length: n }, (_, i) => vfile(i + 100, "v" + i, (i % 300) * 260, y0 + Math.floor(i / 300) * 40));
+
+test("perf: group resize with 30k void items stays cheap per pointermove", async () => {
+  const t = setup({
+    groups: [group(1, "G", null, { collapsed: false })],
+    files: [...manyVoid(30000), ...Array.from({ length: 20 }, (_, i) => file(i + 1, "f" + i, 1))],
+  });
+  try {
+    await frames();
+    const h = t.el.querySelector('.group[data-id="1"] .rz-e');
+    const r = h.getBoundingClientRect();
+    const x0 = r.left + r.width / 2;
+    const y0 = r.top + 20;
+    const ev = (target, type, x) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, buttons: 1, pointerId: 9, clientX: x, clientY: y0 }));
+    ev(h, "pointerdown", x0);
+    const N = 60;
+    const t0 = performance.now();
+    for (let i = 1; i <= N; i++) {
+      ev(t.el, "pointermove", x0 + i * 3);
+      t.canvas.flush();
+    }
+    const avg = (performance.now() - t0) / N;
+    ev(t.el, "pointerup", x0 + N * 3);
+    const upd = t.sent.filter(([ty, p]) => ty === "group.update" && p.w);
+    assertEq(upd.length, 1);
+    // замер: ~3.6 мс до кэша пустоты (layoutVoid и обход 30k корней на каждое движение), ~0.25 мс после
+    if (avg > 2) throw new Error("resize move too slow: " + avg.toFixed(2) + " ms");
+  } finally {
+    t.done();
+  }
+});
+
+test("LOD: dense void items render as a few clusters, not thousands of nodes", async () => {
+  const t = setup({ files: manyVoid(30000, 0) }, { camera: { x: 0, y: 0, zoom: 0.05 } });
+  try {
+    await frames();
+    assertEq(t.el.querySelectorAll(".card-file").length, 0);
+    const n = t.el.querySelectorAll(".void-cluster").length;
+    if (n === 0 || n > 200) throw new Error("clusters: " + n);
+    t.camera.set({ x: 0, y: 0, zoom: 1 });
+    await frames();
+    const cards = t.el.querySelectorAll(".card-file").length;
+    if (cards === 0 || cards > 600) throw new Error("cards: " + cards);
+    assertEq(t.el.querySelectorAll(".void-cluster").length, 0);
+    assertEq(t.canvas.fileAt(pt(t.camera, 105, 5)), 100);
+    assertEq(t.canvas.boxOf(100, "file").x, 0);
+  } finally {
+    t.done();
+  }
+});
+
+test("voidindex: cards straddling bucket edges are found; topmost wins", () => {
+  const mk = (id, x, y) => ({ id, kind: "file", x, y, w: 200, h: 26, children: [] });
+  const ix = buildVoidIndex([mk(1, 500, 500), mk(2, -10, -10), mk(3, 5000, 5000), mk(4, 510, 505)]);
+  assertEq(ix.query({ x: 600, y: 515, w: 10, h: 5 }).map((b) => b.id).sort(), [1, 4]); // корзина (0,0), запрос в (1,1)
+  assertEq(ix.query({ x: 0, y: 0, w: 5, h: 5 }).map((b) => b.id), [2]);
+  assertEq(ix.at({ x: 520, y: 510 }).id, 4);
+  assertEq(ix.at({ x: 3000, y: 3000 }), null);
+  assertEq(ix.query({ x: -1e6, y: -1e6, w: 2e6, h: 2e6 }).length, 4);
+  const cl = ix.clusters({ x: -1e6, y: -1e6, w: 2e6, h: 2e6 });
+  assertEq(cl.map((c) => c.n).reduce((a, b) => a + b, 0), 4);
 });

@@ -1,6 +1,7 @@
 // Полотно: отрисовка только видимого (пул DOM-узлов), LOD, панорама, зум, группы.
 import { layoutGroup, layoutVoid, visibleBoxes } from "./layout.js";
 import { createGroupDrag } from "./groupdrag.js";
+import { buildVoidIndex } from "./voidindex.js";
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { fillChips } from "./tagsbar.js";
@@ -50,7 +51,14 @@ export function createCanvas(el, store, camera, conn) {
     for (let n = 0; g && g.parent_id != null && n < 200; n++) g = store.group(g.parent_id);
     return g ? g.id : id;
   };
-  // Корни: группы верхнего уровня, затем карточки «в пустоте» (сверху при попадании).
+  // Карточки «в пустоте»: свой кэш по версии store (жесты групп его не сбрасывают) и индекс по корзинам.
+  let voidCache = null;
+  function voids() {
+    const v = store.version();
+    if (!voidCache || voidCache.ver !== v) voidCache = { ver: v, idx: buildVoidIndex(layoutVoid(store)) };
+    return voidCache.idx;
+  }
+  // Корни: группы верхнего уровня.
   function ensureLayout() {
     if (roots) return roots;
     roots = [];
@@ -63,7 +71,6 @@ export function createCanvas(el, store, camera, conn) {
       }
       roots.push(b);
     }
-    for (const b of layoutVoid(store)) roots.push(b);
     return roots;
   }
   function ensureIndex() {
@@ -91,7 +98,7 @@ export function createCanvas(el, store, camera, conn) {
 
   // ---------- пул узлов ----------
   const active = new Map(); // key -> element
-  const pool = { group: [], file: [], link: [] };
+  const pool = { group: [], file: [], link: [], cluster: [] };
 
   function makeNode(kind) {
     const n = document.createElement("div");
@@ -106,6 +113,8 @@ export function createCanvas(el, store, camera, conn) {
       n.className = "card card-file";
       n.innerHTML = '<span class="card-icon" aria-hidden="true">📁</span><span class="card-name"></span>' +
         '<span class="tags-slot"></span><span class="ext-badge"></span>';
+    } else if (kind === "cluster") {
+      n.className = "void-cluster";
     } else {
       n.className = "card card-link";
       n.innerHTML = '<span class="link-arrow" aria-hidden="true">↗</span><span class="card-name"></span>';
@@ -150,20 +159,19 @@ export function createCanvas(el, store, camera, conn) {
     n.querySelector(".chevron").textContent = collapsed ? "▸" : "▾";
     fillChips(n.querySelector(".tags-slot"), tags);
   }
-  function fillFile(n, b, lod) {
+  function fillFile(n, b) {
     const f = store.file(b.id);
     if (!f) return;
     n.classList.toggle("selected", !!(api.isSelected && api.isSelected(f.id)));
     const tags = store.fileTags(f.id);
     const dir = f.kind === "dir";
-    const sig = [f.name, f.ext, dir, !!b.void, lod, tags.map((t) => t.id + ":" + t.name).join(",")].join("|");
+    const sig = [f.name, f.ext, dir, !!b.void, tags.map((t) => t.id + ":" + t.name).join(",")].join("|");
     if (n._sig === sig) return;
     n._sig = sig;
     n.dataset.id = f.id;
     n.title = f.name;
     n.classList.toggle("card-dir", dir);
     n.classList.toggle("void", !!b.void);
-    n.classList.toggle("lod", lod); // в LOD видны только карточки в пустоте — меткой без текста
     n.querySelector(".card-icon").hidden = !dir;
     n.querySelector(".card-name").textContent = f.name;
     const badge = n.querySelector(".ext-badge");
@@ -225,7 +233,11 @@ export function createCanvas(el, store, camera, conn) {
     }
     const lod = zoom < LOD_ZOOM;
     // LOD: только рамки верхнего уровня, вглубь не обходим
-    const vis = visibleBoxes(ensureLayout(), viewportRect(), lod ? 0 : Infinity);
+    const rect = viewportRect();
+    const vis = visibleBoxes(ensureLayout(), rect, lod ? 0 : Infinity);
+    // в пустоте: в LOD — скопления по крупной сетке, иначе — только карточки из видимых корзин
+    if (lod) for (const c of voids().clusters(rect)) vis.push(c);
+    else voids().query(rect, vis);
     const seen = new Set();
     for (const b of vis) {
       const key = keyOf(b.kind, b.id);
@@ -246,8 +258,13 @@ export function createCanvas(el, store, camera, conn) {
         n._box = b;
       }
       if (b.kind === "group") fillGroup(n, b, lod);
-      else if (b.kind === "file") fillFile(n, b, lod);
-      else fillLink(n, b);
+      else if (b.kind === "file") fillFile(n, b);
+      else if (b.kind === "cluster") {
+        if (n._sig !== b.n) {
+          n._sig = b.n;
+          n.title = "Элементов в пустоте: " + b.n;
+        }
+      } else fillLink(n, b);
     }
     for (const [key, n] of active) if (!seen.has(key)) release(key, n);
   }
@@ -302,6 +319,10 @@ export function createCanvas(el, store, camera, conn) {
     const p = camera.screenToWorld(screenPt);
     const maxDepth = camera.get().zoom < LOD_ZOOM ? 0 : Infinity;
     const inside = (b) => p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h;
+    if (maxDepth > 0) {
+      const v = voids().at(p); // карточка в пустоте лежит поверх групп
+      if (v) return kind === "file" ? v.id : null;
+    }
     let found = null;
     const walk = (bs, depth) => {
       for (let i = bs.length - 1; i >= 0; i--) {
@@ -343,6 +364,11 @@ export function createCanvas(el, store, camera, conn) {
     groupAt: (pt, excludeId) => deepestAt(pt, "group", excludeId),
     boxOf: (id) => ensureIndex().get(keyOf("group", id)) || null,
     toggleCollapse,
+    expand: (id) => api.expandGroup(id),
+  });
+  // окно потеряло фокус посреди жеста — отмена (призрак убирается, оптимистичное положение откатывается)
+  window.addEventListener("blur", () => {
+    if (gesture) endGesture({ pointerId: -1, clientX: 0, clientY: 0 }, true);
   });
 
   el.addEventListener("pointerdown", (e) => {
@@ -435,7 +461,13 @@ export function createCanvas(el, store, camera, conn) {
     isSelected: null, // (fileId) => boolean — подсветка выделенных карточек
     groupAt: (screenPt) => deepestAt(screenPt, "group"),
     fileAt: (screenPt) => (camera.get().zoom < LOD_ZOOM ? null : deepestAt(screenPt, "file")),
-    boxOf: (id, kind = "group") => ensureIndex().get(keyOf(kind, id)) || null,
+    boxOf: (id, kind = "group") =>
+      ensureIndex().get(keyOf(kind, id)) || (kind === "file" && voids().byId.get(id)) || null,
+    // Свёрнутая группа раскрывается (оптимистично): брошенное в неё остаётся видно.
+    expandGroup(id) {
+      const g = store.group(id);
+      if (g && store.isCollapsed(id)) setCollapsed([g], false);
+    },
     // Свёрнутые предки целевой группы раскрываются (оптимистично, как по клику на шапку).
     // Зум не ниже FOCUS_MIN_ZOOM; слишком большая группа выравнивается левым верхним углом.
     focusGroup(id) {
@@ -490,6 +522,12 @@ export function createCanvas(el, store, camera, conn) {
       schedule();
     },
     render: schedule,
+    // Отрисовать запланированный кадр сразу (тесты производительности).
+    flush() {
+      if (!rafId) return;
+      cancelAnimationFrame(rafId);
+      render();
+    },
   };
   return api;
 }

@@ -212,7 +212,10 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
   function drop(ids, target, from, clone) {
     const gid = target.type === "group" ? target.id : null;
     const to = targetPoint(target);
-    if (assignFiles(ids, gid)) flight(clone, from, to);
+    if (assignFiles(ids, gid)) {
+      flight(clone, from, to);
+      if (gid !== null && canvas.expandGroup) canvas.expandGroup(gid); // свёрнутая группа раскрывается
+    }
   }
 
   // Ярлык на группу: link.move, оптимистично, на ошибке — откат.
@@ -220,6 +223,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
     const l = store.links().find((x) => x.id === id);
     if (!l || l.container_group_id === target.id) return;
     flight(clone, from, targetPoint(target));
+    if (canvas.expandGroup) canvas.expandGroup(target.id);
     const was = l.container_group_id;
     store.applyPatch({ upsert: { links: [{ ...l, container_group_id: target.id }] } });
     conn.send("link.move", { id, container_group_id: target.id }).catch((err) => {

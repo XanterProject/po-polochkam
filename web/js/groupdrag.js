@@ -27,7 +27,7 @@ export function canDropGroup(store, dragId, targetId) {
 const toastRoot = () => document.getElementById("overlay-root") || document.body;
 
 // ctx: { el, store, camera, conn, positions, sizes, originOf, rootOf, invalidateRoot, schedule,
-//        groupAt(screenPt, excludeId), boxOf(id), toggleCollapse }
+//        groupAt(screenPt, excludeId), boxOf(id), toggleCollapse, expand(id) }
 export function createGroupDrag(ctx) {
   const { el, store, camera, conn, positions, sizes } = ctx;
   let g = null;
@@ -105,7 +105,7 @@ export function createGroupDrag(ctx) {
           g.ghost = document.createElement("div");
           g.ghost.className = "drag-ghost";
           g.ghost.textContent = "Группа «" + ((store.group(g.id) || {}).name || "") + "»";
-          document.body.appendChild(g.ghost);
+          toastRoot().appendChild(g.ghost);
         }
         g.ghost.style.transform = `translate(${client.x + 14}px, ${client.y + 14}px)`;
       }
@@ -154,6 +154,8 @@ export function createGroupDrag(ctx) {
         // в другую группу: оптимистично, позиционное переопределение больше не нужно
         if (o) positions.delete(gs.id);
         updateGroup(gs.id, { parent_id: gs.target });
+        if (ctx.expand) ctx.expand(gs.target); // свёрнутая цель раскрывается
+
         return;
       }
       if (gs.top) {

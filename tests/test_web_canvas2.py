@@ -243,3 +243,38 @@ def test_grid_background_follows_camera(page):
     frames(cdp)
     assert "48px 48px" in cdp.eval("document.getElementById('canvas').style.backgroundSize")
     assert not cdp.errors, cdp.errors
+
+
+def test_drop_onto_collapsed_group_expands_it(page):
+    cdp, ids = page, page.ids
+    a = ids["А"]
+    cdp.eval(f"window.__app.conn.send('group.update', {{ id: {a}, collapsed: true }})")
+    assert _wait(cdp, f"window.__app.store.isCollapsed({a}) === true", 50)
+    frames(cdp)
+    # группа на свёрнутую группу
+    bb, ab = box(cdp, ids["Б"]), box(cdp, a)
+    assert ab["h"] == 34
+    _drag(cdp, scr(cdp, bb["x"] + 40, bb["y"] + 15), scr(cdp, ab["x"] + 100, ab["y"] + 15))
+    assert _wait(cdp, f"window.__app.store.group({ids['Б']}).parent_id === {a}", 100)
+    assert _wait(cdp, f"window.__app.store.isCollapsed({a}) === false", 50)
+    cdp.eval("new Promise((r) => setTimeout(r, 400))")
+    assert cdp.eval(f"window.__app.store.group({a}).collapsed") is False  # сервер подтвердил
+    frames(cdp)
+    assert box(cdp, ids["Б"]) is not None  # вложенная группа видна
+    # файл из панели на свёрнутую группу
+    cdp.eval(f"window.__app.conn.send('group.update', {{ id: {a}, collapsed: true }})")
+    assert _wait(cdp, f"window.__app.store.isCollapsed({a}) === true", 50)
+    frames(cdp)
+    f6 = page.fids["f6.txt"]
+    row = cdp.eval("""(() => {
+      const r = [...document.querySelectorAll('.vl-row')].find((x) => x.querySelector('.row-name').textContent === 'f6.txt');
+      const b = r.querySelector('.row-name').getBoundingClientRect();
+      return [b.left + b.width / 2, b.top + b.height / 2];
+    })()""")
+    ab = box(cdp, a)
+    _drag(cdp, row, scr(cdp, ab["x"] + 100, ab["y"] + 15))
+    assert _wait(cdp, f"window.__app.store.file({f6}).group_id === {a}", 100)
+    assert _wait(cdp, f"window.__app.store.isCollapsed({a}) === false", 50)
+    frames(cdp)
+    assert box(cdp, f6, "file") is not None
+    assert not cdp.errors, cdp.errors
