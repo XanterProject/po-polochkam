@@ -372,3 +372,95 @@ def test_children_by_parent(conn, state):
     assert f["kind"] == "file" and f["parent_id"] == d and f["loaded"] is False
     assert f["x"] is None and f["tags"] == []
     assert state.file_dicts([d])[0]["kind"] == "dir"
+
+
+def test_transient_sqlite_error_does_not_back_up(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "state.db"
+    db.connect(str(path)).close()
+
+    def locked(p):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "_stored_version", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        db.connect(str(path))
+    assert not [p for p in tmp_path.iterdir() if ".old-" in p.name]
+
+
+def test_stored_version_reraises_other_errors(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "state.db"
+    db.connect(str(path)).close()
+
+    class Boom:
+        def execute(self, *a):
+            raise sqlite3.OperationalError("database is locked")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(db.sqlite3, "connect", lambda *a, **k: Boom())
+    with pytest.raises(sqlite3.OperationalError):
+        db._stored_version(str(path))
+    (tmp_path / "junk.db").write_bytes(b"not a database at all" * 50)
+    monkeypatch.undo()
+    assert db._stored_version(str(tmp_path / "junk.db")) is None
+
+
+def test_backup_failure_rolls_back_and_raises(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "state.db"
+    c = sqlite3.connect(str(path)); c.execute("CREATE TABLE t(a)"); c.commit(); c.close()
+    (tmp_path / "state.db-wal").write_bytes(b"w")
+    (tmp_path / "state.db-shm").write_bytes(b"s")
+    real = db.os.replace
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(src)
+        if src.endswith("-shm"):
+            raise PermissionError("занято")
+        return real(src, dst)
+
+    monkeypatch.setattr(db.os, "replace", flaky)
+    with pytest.raises(RuntimeError, match="Не удалось отложить старую базу"):
+        db._backup_old(str(path))
+    monkeypatch.undo()
+    assert (tmp_path / "state.db").exists()
+    assert (tmp_path / "state.db-wal").read_bytes() == b"w"
+    assert (tmp_path / "state.db-shm").read_bytes() == b"s"
+    assert not [p for p in tmp_path.iterdir() if ".old-" in p.name]
+    assert calls[0].endswith("-wal") and str(path) not in calls  # основной файл не тронут
+
+
+def test_backup_moves_main_file_last(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "state.db"
+    c = sqlite3.connect(str(path)); c.execute("CREATE TABLE t(a)"); c.commit(); c.close()
+    (tmp_path / "state.db-wal").write_bytes(b"w")
+    order = []
+    real = db.os.replace
+    monkeypatch.setattr(db.os, "replace", lambda s, d: (order.append(s), real(s, d))[1])
+    db._backup_old(str(path))
+    assert order[-1] == str(path) and order[0].endswith("-wal")
+
+
+def test_assign_files_rejects_bad_coordinates(state, add_file):
+    f = add_file("a.txt")
+    for x, y in [(1, None), (None, 1), ("a", 1), (float("nan"), 1), (1, float("inf")), (True, 1)]:
+        with pytest.raises(ValidationError):
+            state.assign_files([f], None, x=x, y=y)
+
+
+def test_group_size_rejects_nan_inf(state):
+    g = state.create_group("G")
+    for dim in ("w", "h"):
+        for bad in (float("nan"), float("inf")):
+            with pytest.raises(ValidationError):
+                state.update_group(g["id"], **{dim: bad})
+
+
+def test_schema_version_not_exposed(state):
+    assert "schema_version" not in state.snapshot()["settings"]
+    assert "schema_version" not in state.get_settings()

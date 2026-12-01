@@ -88,16 +88,24 @@ CREATE TABLE IF NOT EXISTS apply_ops (
 
 
 def _stored_version(path: str):
-    """schema_version существующего файла БД или None (нет таблицы/ключа/не БД)."""
+    """schema_version существующего файла БД или None, если файл — не БД,
+    в нём нет таблицы settings или ключа. Прочие ошибки SQLite (блокировка,
+    ввод-вывод) пробрасываются: это не признак старой базы."""
+    c = None
     try:
         c = sqlite3.connect(path)
-        try:
-            row = c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
-        finally:
-            c.close()
+        row = c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
         return json.loads(row[0]) if row else None
-    except (sqlite3.Error, ValueError):
+    except sqlite3.DatabaseError as e:
+        msg = str(e).lower()
+        if "no such table" in msg or "not a database" in msg:
+            return None
+        raise
+    except ValueError:
         return None
+    finally:
+        if c is not None:
+            c.close()
 
 
 def _backup_old(path: str) -> None:
@@ -107,10 +115,23 @@ def _backup_old(path: str) -> None:
     while os.path.exists(target):
         target = f"{path}.old-{stamp}-{n}"
         n += 1
-    os.replace(path, target)
-    for suffix in ("-wal", "-shm"):
-        if os.path.exists(path + suffix):
-            os.replace(path + suffix, target + suffix)
+    # сначала -wal/-shm, основной файл последним; при сбое откат
+    pairs = [(path + sfx, target + sfx) for sfx in ("-wal", "-shm") if os.path.exists(path + sfx)]
+    pairs.append((path, target))
+    done = []
+    try:
+        for src, dst in pairs:
+            os.replace(src, dst)
+            done.append((src, dst))
+    except OSError as e:
+        for src, dst in reversed(done):
+            try:
+                os.replace(dst, src)
+            except OSError:
+                pass
+        raise RuntimeError(
+            f"Не удалось отложить старую базу {path}: {e}. Закройте другие копии программы."
+        ) from e
 
 
 def connect(path: str) -> sqlite3.Connection:

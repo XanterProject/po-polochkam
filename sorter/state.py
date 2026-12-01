@@ -1,5 +1,6 @@
 """Репозиторий состояния: группы, файлы, теги, ярлыки, настройки."""
 import json
+import math
 import re
 import sqlite3
 
@@ -210,7 +211,7 @@ class State:
         for dim, minimum in (("w", MIN_GROUP_W), ("h", MIN_GROUP_H)):
             v = fields.get(dim)
             if dim in fields and v is not None and (
-                isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < minimum
             ):
                 raise ValidationError(f"Минимальный размер группы по {'ширине' if dim == 'w' else 'высоте'} — {minimum}")
         values = dict(fields)
@@ -277,6 +278,12 @@ class State:
         file_ids = list(file_ids)
         if group_id is not None:
             self._group(group_id)
+        if group_id is None and (x is None) != (y is None):
+            raise ValidationError("Координаты x и y нужно указывать вместе")
+        if group_id is None and x is not None:
+            for v in (x, y):
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                    raise ValidationError("Координаты должны быть конечными числами")
         void = group_id is None and x is not None and y is not None
         rows = [
             (group_id, float(x) if void else None, float(y) + 24 * i if void else None, f)
