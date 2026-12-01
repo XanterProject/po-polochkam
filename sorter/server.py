@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from . import applier, db, scanner
 from . import shell as shell_module
 from .planner import build_plan, plan_token
-from .state import State, ValidationError
+from .state import State, ValidationError, chunks
 
 log = logging.getLogger(__name__)
 
@@ -188,7 +188,7 @@ class Hub:
             return None
 
     def _build(self, snap: dict):
-        return build_plan(snap, os.path.exists, to_unc, self._read_link)
+        return build_plan(snap, applier.RealFs().exists, to_unc, self._read_link)
 
     async def _apply(self, make_run) -> None:
         """make_run(conn) -> run_id; выполняется в потоке. Блокирует мутации и сканы.
@@ -323,7 +323,10 @@ class Hub:
     def _groups_by_ids(self, ids: list) -> list:
         if not ids:
             return []
-        return self.state.group_dicts(f"WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+        out = []
+        for part in chunks(list(dict.fromkeys(ids))):
+            out += self.state.group_dicts(f"WHERE id IN ({','.join('?' * len(part))})", tuple(part))
+        return sorted(out, key=lambda g: g["id"])
 
     @staticmethod
     def _patch(upsert=None, remove=None, settings=None) -> dict:

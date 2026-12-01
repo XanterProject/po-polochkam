@@ -24,6 +24,15 @@ _FILE_COLS = (
 _UPDATABLE_GROUP_FIELDS = {"name", "x", "y", "color", "collapsed", "parent_id", "w", "h"}
 
 
+# не больше стольких параметров в одном IN (...): безопасно для любой сборки SQLite
+MAX_SQL_PARAMS = 900
+
+
+def chunks(seq: list, size: int = MAX_SQL_PARAMS):
+    for i in range(0, len(seq), size):
+        yield seq[i:i + size]
+
+
 class ValidationError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
@@ -75,8 +84,10 @@ class State:
         else:
             if not ids:
                 return []
-            marks = ",".join("?" * len(ids))
-            rows = self.conn.execute(f"SELECT {_FILE_COLS} FROM files WHERE id IN ({marks})", ids).fetchall()
+            rows = []
+            for part in chunks(list(dict.fromkeys(ids))):
+                marks = ",".join("?" * len(part))
+                rows += self.conn.execute(f"SELECT {_FILE_COLS} FROM files WHERE id IN ({marks})", part).fetchall()
             order = {fid: i for i, fid in enumerate(ids)}
             rows.sort(key=lambda r: order[r["id"]])
         tags: dict = {}

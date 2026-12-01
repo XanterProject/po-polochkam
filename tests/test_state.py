@@ -464,3 +464,15 @@ def test_group_size_rejects_nan_inf(state):
 def test_schema_version_not_exposed(state):
     assert "schema_version" not in state.snapshot()["settings"]
     assert "schema_version" not in state.get_settings()
+
+
+def test_file_dicts_with_more_ids_than_sqlite_variables(conn, state):
+    """Раскрытие папки на 33 тыс. элементов: патч запрашивает их все сразу — запрос
+    режется на части (лимит переменных SQLite — 32766)."""
+    n = 33000
+    conn.executemany("INSERT INTO files(path, source_root, rel_path, name) VALUES (?,?,?,?)",
+                     [(rf"C:\s\f{i}", r"C:\s", f"f{i}", f"f{i}") for i in range(n)])
+    conn.commit()
+    ids = [r[0] for r in conn.execute("SELECT id FROM files ORDER BY id DESC")]
+    got = state.file_dicts(ids)
+    assert [f["id"] for f in got] == ids

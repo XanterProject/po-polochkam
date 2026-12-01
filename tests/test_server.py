@@ -1329,3 +1329,34 @@ def test_apply_requests_a_rescan_when_finished(make_client, tmp_path):
             assert calls == [1]
         finally:
             ws.__exit__(None, None, None)
+
+
+def test_preview_sees_existing_files_on_long_paths(tmp_path, web_dir, shell, monkeypatch):
+    """Предпросмотр проверяет занятость путей с учётом длинных путей (как применение):
+    иначе план и токен не совпали бы с тем, что увидит applier."""
+    from sorter.applier import _long
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    dest = str(tmp_path)
+    while len(dest) < 280:
+        dest = os.path.join(dest, "d" * 40)
+    os.makedirs(_long(os.path.join(dest, "Г")))
+    with open(_long(os.path.join(dest, "Г", "a.txt")), "w", encoding="utf-8") as f:
+        f.write("busy")
+    app = create_app(str(tmp_path / "state.db"), web_dir, shell=shell, start_scanner=False)
+    hub = app.state.hub
+    hub.state.set_settings(sources=[str(src)], destination=dest)
+    from sorter import scanner
+    scanner.scan(hub.conn, [str(src)], dest)
+    g = hub.state.create_group("Г")
+    fid = hub.state.file_dicts()[0]["id"]
+    hub.state.assign_files([fid], g["id"])
+    from sorter import applier
+    seen = []
+    real = applier.RealFs.exists
+    monkeypatch.setattr(applier.RealFs, "exists", lambda self, p: (seen.append(p), real(self, p))[1])
+    plan = hub._build(hub.state.snapshot())
+    assert [o.dst for o in plan.ops if o.kind == "move"] == [os.path.join(dest, "Г", "a (2).txt")]
+    assert os.path.join(dest, "Г", "a.txt") in seen  # та же проверка, что у applier (\?\-префикс)
