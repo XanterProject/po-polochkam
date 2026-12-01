@@ -370,12 +370,14 @@ def scan(conn, sources: list[str], destination: str | None,
             result.relinked.append(fid)
 
         rows = conn.execute("SELECT * FROM files").fetchall()
-        by_id = {r["id"]: r for r in rows}
         known = {_key(r["path"]): r for r in rows}
         parent_of = {r["id"]: r["parent_id"] for r in rows}
 
+        # Записи под назначением, которые пользователь «снял» (расформировал группу, вернул
+        # в панель), не удаляются: файл остаётся на диске, а план отправит его в
+        # «Не распределённое». Удаление — только при подтверждённой пропаже (через missing,
+        # под тормозом массового удаления).
         missing = []   # кандидаты на удаление (и перепривязку)
-        dropped = []   # непринадлежащие пользователю записи внутри назначения — без перепривязки
         undir_ids = set()  # бывшие папки, ставшие файлами: их уцелевших детей переподвешиваем
         for k, row in known.items():
             if k in found:
@@ -405,8 +407,6 @@ def scan(conn, sources: list[str], destination: str | None,
                         changed = True
                 if changed:
                     result.updated.append(row["id"])
-            elif in_dest_zone(k) and not _anchored(row, by_id, dest_key):
-                dropped.append(row)  # группы программы в назначении — не элементы дерева
             elif is_failed(k):
                 continue  # уровень не читался (сеть, права) — запись не трогаем
             elif k in read_ok:
@@ -445,7 +445,7 @@ def scan(conn, sources: list[str], destination: str | None,
                 relinked_ids.add(fid)
                 used_new.add(_key(en.path))
 
-        to_remove = [row for row in missing if row["id"] not in relinked_ids] + dropped
+        to_remove = [row for row in missing if row["id"] not in relinked_ids]
         if len(to_remove) > BRAKE_MIN and len(to_remove) > BRAKE_SHARE * len(known):
             log.warning("Сканирование пропустило удаление %d записей из %d: слишком много "
                         "элементов пропало сразу", len(to_remove), len(known))

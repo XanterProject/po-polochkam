@@ -746,12 +746,13 @@ def test_destination_set_over_existing_items_is_not_read(tmp_path, conn):
     out = item(conn, "Out")
     assert out is not None and out["id"] == did and out["group_id"] == lab
     assert conn.execute("SELECT COUNT(*) FROM file_tags WHERE file_id=?", (did,)).fetchone()[0] == 1
-    assert sorted(r.removed) == sorted([gid, xid])  # неразложенное внутри назначения снято
+    # неразложенное внутри назначения не удаляется, пока лежит на диске (его увезёт план)
+    assert r.removed == [] and item(conn, "G")["id"] == gid and item(conn, "x.txt")["id"] == xid
     r2 = scan(conn, [src], dest)
     assert (r2.added, r2.removed, r2.relinked, r2.updated) == ([], [], [], [])
 
 
-def test_unplaced_records_under_destination_dropped_placed_kept(tmp_path, conn):
+def test_unplaced_records_under_destination_kept_while_on_disk(tmp_path, conn):
     src, dest = str(tmp_path / "src"), str(tmp_path / "dest")
     write(os.path.join(src, "a.txt"))
     write(os.path.join(dest, "G", "p.txt"))
@@ -763,6 +764,9 @@ def test_unplaced_records_under_destination_dropped_placed_kept(tmp_path, conn):
                      (p, src, name, name, "txt", grp))
     conn.commit()
     pid, uid = item_id(conn, "p.txt"), item_id(conn, "u.txt")
+    r = scan(conn, [src], dest)
+    assert r.removed == [] and item(conn, "p.txt")["id"] == pid and item(conn, "u.txt")["id"] == uid
+    os.remove(os.path.join(dest, "G", "u.txt"))
     r = scan(conn, [src], dest)
     assert r.removed == [uid] and item(conn, "p.txt")["id"] == pid
 
@@ -865,3 +869,66 @@ def test_expand_matches_case_insensitively_and_returns_children(tmp_tree, conn):
     ids = expand(conn, sid)
     assert ids == [uid] and len(files(conn)) == 3  # дубль не вставлен
     assert item(conn, "B.TXT")["parent_id"] == sid
+
+
+# ---------- финальное ревью итерации 2 ----------
+
+def _applied_into_group(tmp_path, conn):
+    """report.docx и папка Proj применены в группу G (с тегом)."""
+    src, dest = str(tmp_path / "S"), str(tmp_path / "D")
+    write(os.path.join(src, "report.docx"), "r")
+    write(os.path.join(src, "Proj", "a.txt"), "a")
+    os.makedirs(dest)
+    st = State(conn)
+    st.set_settings(sources=[src], destination=dest)
+    scan(conn, [src], dest)
+    g = st.create_group("G")
+    t = st.create_tag("важно")
+    ids = [item_id(conn, "report.docx"), item_id(conn, "Proj")]
+    st.assign_files(ids, g["id"])
+    st.attach_tag(t["id"], "file", ids)
+    res = _apply(conn, st, str(tmp_path / "logs"))
+    assert res.failed == [] and res.moved == 1 and res.moved_dirs == 1
+    scan(conn, [src], dest)
+    return src, dest, st, g, ids
+
+
+def _assert_unplaced_applied_survive(tmp_path, conn, src, dest, st, ids):
+    r = scan(conn, [src], dest)
+    assert r.removed == []
+    rows = {f["id"]: f for f in st.file_dicts()}
+    assert set(ids) <= set(rows)
+    assert all(rows[i]["tags"] for i in ids)  # теги на месте
+    plan = build_plan(st.snapshot(), os.path.exists)
+    dsts = {o.file_id: o.dst for o in plan.ops if o.kind in ("move", "move_dir")}
+    assert dsts == {ids[0]: os.path.join(dest, UNSORTED, "report.docx"),
+                    ids[1]: os.path.join(dest, UNSORTED, "Proj")}
+    res = _apply(conn, st, str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.path.isfile(os.path.join(dest, UNSORTED, "report.docx"))
+    assert os.path.isfile(os.path.join(dest, UNSORTED, "Proj", "a.txt"))
+    r = scan(conn, [src], dest)
+    assert r.removed == []
+    rows = {f["id"]: f for f in st.file_dicts()}
+    assert all(rows[i]["tags"] for i in ids)
+
+
+def test_disbanded_group_keeps_applied_items_and_replans_them_to_unsorted(tmp_path, conn):
+    src, dest, st, g, ids = _applied_into_group(tmp_path, conn)
+    st.disband_group(g["id"])
+    _assert_unplaced_applied_survive(tmp_path, conn, src, dest, st, ids)
+
+
+def test_applied_items_dragged_back_to_panel_keep_records(tmp_path, conn):
+    src, dest, st, g, ids = _applied_into_group(tmp_path, conn)
+    st.assign_files(ids, None)
+    _assert_unplaced_applied_survive(tmp_path, conn, src, dest, st, ids)
+
+
+def test_unplaced_applied_item_removed_only_when_confirmed_gone(tmp_path, conn):
+    src, dest, st, g, ids = _applied_into_group(tmp_path, conn)
+    st.assign_files(ids, None)
+    os.remove(os.path.join(dest, "G", "report.docx"))
+    r = scan(conn, [src], dest)
+    assert r.removed == [ids[0]]
+    assert item(conn, "Proj")["id"] == ids[1]
