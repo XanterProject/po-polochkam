@@ -14,7 +14,7 @@ UNSORTED_DIR = "Не распределённое"
 
 @dataclass
 class Op:
-    kind: Literal["move", "shortcut", "rmdir"]
+    kind: Literal["move", "move_dir", "shortcut", "rmdir"]
     src: str | None
     dst: str
     file_id: int | None = None
@@ -98,11 +98,103 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     def group_dir(gid: int) -> str:
         return ntpath.join(dest, *group_parts(gid))
 
-    # (file, desired, kind) — kind: group | trash | unsorted
+    def ancestors_into(path_norm: str, acc: set[str]) -> None:
+        """Добавляет path_norm и всех его предков; останавливается на уже добавленном."""
+        t = path_norm
+        while t not in acc:
+            acc.add(t)
+            parent = ntpath.dirname(t)
+            if parent == t:
+                break
+            t = parent
+
+    norm_cache: dict[str, str] = {}
+
+    def nrm(p: str) -> str:
+        n = norm_cache.get(p)
+        if n is None:
+            n = norm_cache[p] = _norm(p)
+        return n
+
+    items = sorted(snap["files"], key=lambda x: x["id"])
+    by_id = {f["id"]: f for f in items}
+
+    def is_dir(f: dict) -> bool:
+        return f.get("kind") == "dir"
+
+    def placed(f: dict) -> bool:
+        return f["group_id"] is not None and f["group_id"] in groups
+
+    dest_key = nrm(dest).rstrip("\\")
+
+    def holds_dest(f: dict) -> bool:
+        """Папка — назначение или его предок: перенос целиком унёс бы назначение в себя."""
+        k = nrm(f["path"]).rstrip("\\")
+        return dest_key == k or dest_key.startswith(k + "\\")
+
+    def anchor(f: dict) -> bool:
+        """Разложенная папка, которая переносится целиком вместе с содержимым."""
+        return is_dir(f) and placed(f) and not holds_dest(f)
+
+    # «внутри разложенной папки»: предок по цепочке parent_id или по префиксу пути разложен
+    placed_dir_paths = {nrm(f["path"]) for f in items if anchor(f)}
+    chain_memo: dict[int, bool] = {}  # id -> «сам разложен или внутри разложенного»
+
+    def inside_by_chain(f: dict) -> bool:
+        path: list[int] = []
+        cur = by_id.get(f.get("parent_id"))
+        result = False
+        while cur is not None:
+            cid = cur["id"]
+            if cid in chain_memo:
+                result = chain_memo[cid]
+                break
+            if cid in path:  # цикл в данных: не считаем вложенным
+                break
+            if anchor(cur):
+                result = chain_memo[cid] = True
+                break
+            path.append(cid)
+            cur = by_id.get(cur.get("parent_id"))
+        for cid in path:
+            chain_memo[cid] = result
+        return result
+
+    path_memo: dict[str, bool] = {}  # папка -> «она или её предок разложены»
+
+    def inside_by_path(f: dict) -> bool:
+        if not placed_dir_paths:
+            return False
+        t = ntpath.dirname(nrm(f["path"]))
+        seen: list[str] = []
+        res = False
+        while True:
+            if t in path_memo:
+                res = path_memo[t]
+                break
+            if t in placed_dir_paths:
+                res = True
+                break
+            seen.append(t)
+            parent = ntpath.dirname(t)
+            if parent == t:
+                break
+            t = parent
+        for d in seen:
+            path_memo[d] = res
+        return res
+
+    # (item, desired, kind) — kind: group | trash | unsorted
     wanted = []
-    for f in sorted(snap["files"], key=lambda x: x["id"]):
+    for f in items:
+        if is_dir(f) and holds_dest(f):
+            continue
         g = groups.get(f["group_id"]) if f["group_id"] is not None else None
         if g is None:
+            if inside_by_chain(f) or inside_by_path(f):
+                continue  # едет вместе с разложенной папкой-предком
+            if is_dir(f) and f.get("loaded"):
+                continue  # раскрытая папка сама не переносится: её содержимое — по своим правилам
             wanted.append((f, ntpath.join(dest, UNSORTED_DIR, f["rel_path"]), "unsorted"))
         elif g["kind"] == "trash":
             wanted.append((f, ntpath.join(dest, TRASH_DIR, f["rel_path"]), "trash"))
@@ -110,26 +202,60 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
             wanted.append((f, ntpath.join(group_dir(g["id"]), f["name"]), "group"))
 
     reserved: set[str] = set()
-    pending = []
+    kept_dirs: set[str] = set()  # папки, стоящие на месте, и их предки: не rmdir
+    pending_files, pending_dirs = [], []
     for f, desired, kind in wanted:
         if _in_place(f["path"], desired):
-            reserved.add(_norm(f["path"]))
+            reserved.add(nrm(f["path"]))
+            if is_dir(f):
+                ancestors_into(nrm(f["path"]), kept_dirs)
         else:
-            pending.append((f, desired, kind))
+            (pending_dirs if is_dir(f) else pending_files).append((f, desired, kind))
 
-    def taken(p: str) -> bool:
-        return _norm(p) in reserved or exists(p)
+    def depth(p: str) -> int:
+        return nrm(p).count("\\")
+
+    group_dirs = {nrm(group_dir(gid)) for gid, g in groups.items() if g["kind"] != "trash"}
+
+    def taken_file(p: str) -> bool:
+        n = nrm(p)
+        return n in reserved or n in group_dirs or exists(p)
+
+    # папки, которые появятся из-за других операций (предки назначений, папки групп):
+    # переносимая папка не должна встать на такой путь — это было бы слияние
+    implicit: set[str] = set()
+    for gd in group_dirs:
+        ancestors_into(gd, implicit)
+
+    def taken_dir(p: str) -> bool:
+        n = nrm(p)
+        return n in reserved or n in implicit or exists(p)
 
     moves: list[Op] = []
-    to_trash = to_unsorted = 0
-    for f, desired, kind in pending:
-        dst = unique_path(desired, taken)
-        reserved.add(_norm(dst))
+    kind_of: dict[int, str] = {}
+    pending_files.sort(key=lambda w: (-depth(w[0]["path"]), w[0]["id"]))
+    for f, desired, kind in pending_files:
+        dst = unique_path(desired, taken_file)
+        reserved.add(nrm(dst))
         moves.append(Op("move", f["path"], dst, f["id"]))
-        if kind == "trash":
-            to_trash += 1
-        elif kind == "unsorted":
-            to_unsorted += 1
+        kind_of[f["id"]] = kind
+    if pending_dirs:
+        for m in moves:
+            ancestors_into(ntpath.dirname(nrm(m.dst)), implicit)
+    # глубже по назначению — раньше: мелкая папка не займёт путь-предок глубокой
+    pending_dirs.sort(key=lambda w: (-depth(w[1]), -depth(w[0]["path"]), w[0]["id"]))
+    for f, desired, kind in pending_dirs:
+        dst = unique_path(desired, taken_dir)
+        reserved.add(nrm(dst))
+        ancestors_into(nrm(dst), implicit)
+        moves.append(Op("move_dir", f["path"], dst, f["id"]))
+        kind_of[f["id"]] = kind
+
+    # порядок: глубже по исходному пути — раньше (потомки уходят до папки-предка), затем id
+    moves.sort(key=lambda o: (-depth(o.src), o.file_id))
+    n_files = sum(1 for o in moves if o.kind == "move")
+    to_trash = sum(1 for k in kind_of.values() if k == "trash")
+    to_unsorted = sum(1 for k in kind_of.values() if k == "unsorted")
 
     shortcuts: list[Op] = []
     for ln in sorted(snap["links"], key=lambda x: x["id"]):
@@ -140,43 +266,62 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         desired = ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk")
         target = to_unc(group_dir(tgt["id"]))
         if _link_exists(desired, target, exists, read_link):
-            reserved.add(_norm(desired))
+            reserved.add(nrm(desired))
             continue  # такой ярлык уже лежит в папке: повторное применение не плодит копии
-        dst = unique_path(desired, taken)
-        reserved.add(_norm(dst))
+        dst = unique_path(desired, taken_file)
+        reserved.add(nrm(dst))
         shortcuts.append(Op("shortcut", target, dst))
 
-    # rmdir: исходные папки уходящих файлов и их предки до корня источника (не включая)
-    # папка «занята», если она сама или её потомок — каталог назначения какого-то
-    # перемещения; множество всех предков целевых папок даёт проверку за O(1)
-    busy: set[str] = set()
+    # rmdir: исходные папки уходящих элементов и их предки до корня источника (не включая).
+    # Папка «занята», если она сама или её потомок — каталог назначения какого-то
+    # перемещения или папка, стоящая на месте; множество предков даёт проверку за O(1).
+    busy: set[str] = set(kept_dirs)
     for m in moves:
-        t = _norm(ntpath.dirname(m.dst))
-        while t not in busy:
-            busy.add(t)
-            parent = ntpath.dirname(t)
-            if parent == t:
-                break
-            t = parent
-    by_id = {f["id"]: f for f in snap["files"]}
+        ancestors_into(nrm(ntpath.dirname(m.dst)), busy)
+    moved_dirs = {nrm(m.src) for m in moves if m.kind == "move_dir"}
     cand: dict[str, tuple[str, int]] = {}
     root_keys: dict[str, str] = {}
     for m in moves:
         root = by_id[m.file_id]["source_root"]
         rk = root_keys.get(root)
         if rk is None:
-            rk = root_keys[root] = _norm(root).rstrip("\\") + "\\"
+            rk = root_keys[root] = nrm(root).rstrip("\\") + "\\"
         d = ntpath.dirname(m.src)
-        nd = _norm(d)
+        nd = nrm(d)
         while nd.startswith(rk) and nd not in cand:  # предки уже добавленной папки уже есть
             cand[nd] = (d, nd.count("\\") + 1)
             d, nd = ntpath.dirname(d), ntpath.dirname(nd)
 
+    under_memo: dict[str, bool] = {}
+
+    def under_moved_dir(nd: str) -> bool:
+        """Папка переносится целиком или лежит внутри такой: её старого пути не будет."""
+        if not moved_dirs:
+            return False
+        seen: list[str] = []
+        t, res = nd, False
+        while True:
+            if t in under_memo:
+                res = under_memo[t]
+                break
+            if t in moved_dirs:
+                res = True
+                break
+            seen.append(t)
+            parent = ntpath.dirname(t)
+            if parent == t:
+                break
+            t = parent
+        for s in seen:
+            under_memo[s] = res
+        return res
+
     rmdirs = [Op("rmdir", None, d) for nd, (d, _) in
-              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0])) if nd not in busy]
+              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0]))
+              if nd not in busy and not under_moved_dir(nd)]
 
     return Plan(
         ops=moves + shortcuts + rmdirs,
-        summary={"moves": len(moves), "to_trash": to_trash, "to_unsorted": to_unsorted,
-                 "links": len(shortcuts), "rmdirs": len(rmdirs)},
+        summary={"moves": n_files, "dirs": len(moves) - n_files, "to_trash": to_trash,
+                 "to_unsorted": to_unsorted, "links": len(shortcuts), "rmdirs": len(rmdirs)},
     )
