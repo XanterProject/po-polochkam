@@ -121,7 +121,7 @@ def test_resume_prompt_after_crash(tmp_path, cdp_page):
         _press(cdp, f"{MODAL} .modal-ok")
         _w(cdp, "!!document.querySelector('.apply-report')", "отчёт о возобновлении")
         assert cdp.eval("window.__sawOverlay") is True
-        assert cdp.eval("document.querySelector('.report-done').textContent") == "Перемещено файлов: 0, ярлыков: 0, удалено папок: 2"
+        assert cdp.eval("document.querySelector('.report-done').textContent") == "Перемещено файлов: 0, папок: 0, ярлыков: 0, удалено папок: 2"
         assert not d1.exists() and not d2.exists() and _pending(db_path) is None
         _press(cdp, ".apply-report .modal-ok")
         assert not cdp.errors, cdp.errors

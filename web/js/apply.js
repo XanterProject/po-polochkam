@@ -21,10 +21,16 @@ export function plural(n, one, few, many) {
 
 export function summaryText(s) {
   const n = s.moves | 0;
+  const k = s.dirs | 0;
+  const skipped = s.skipped_dirs | 0;
   return (
-    `Будет перемещено ${formatCount(n)} ${plural(n, "файл", "файла", "файлов")}, ` +
+    `Будет перемещено ${formatCount(n)} ${plural(n, "файл", "файла", "файлов")} ` +
+    `и ${formatCount(k)} ${plural(k, "папка", "папки", "папок")}, ` +
     `из них ${formatCount(s.to_trash)} в !УДАЛЕНИЕ!, ${formatCount(s.to_unsorted)} в „Не распределённое“; ` +
     `ярлыков ${formatCount(s.links)}; будет удалено пустых папок ${formatCount(s.rmdirs)}.\n` +
+    (skipped
+      ? `Папок не будет перенесено: ${formatCount(skipped)} — внутри них лежит папка назначения.\n`
+      : "") +
     "УВЕРЕНЫ? Данное действие не обратимо."
   );
 }
@@ -49,11 +55,12 @@ export const ABANDON_TEXT = "Прерванное применение буде�
 export const CONN_LOST_APPLY = "Соединение потеряно во время применения — состояние будет показано после переподключения";
 
 export function reportText(r) {
-  return `Перемещено файлов: ${formatCount(r.moved)}, ярлыков: ${formatCount(r.links)}, удалено папок: ${formatCount((r.removed_dirs || []).length)}`;
+  return `Перемещено файлов: ${formatCount(r.moved)}, папок: ${formatCount(r.moved_dirs)}, ярлыков: ${formatCount(r.links)}, ` +
+    `удалено папок: ${formatCount((r.removed_dirs || []).length)}`;
 }
 
 export function nothingToApply(s) {
-  return !(s.moves || s.links || s.rmdirs);
+  return !(s.moves || s.dirs || s.links || s.rmdirs);
 }
 
 export const progressText = (done, total) => `Применение… ${formatCount(done)} из ${formatCount(total)}`;

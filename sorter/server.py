@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import logging
 import ntpath
 import os
@@ -83,6 +84,7 @@ class Hub:
         self.scan_running = False
         self.scanned = 0
         self.applying = False
+        self.last_scan_finished: str | None = None  # ISO-время конца последнего скана (для панели «Отладка»)
         self.scan_event: asyncio.Event | None = None
         # tree.expand, скан и применение пишут в БД со своих соединений — по одному
         self.db_lock = asyncio.Lock()
@@ -149,6 +151,7 @@ class Hub:
             failure = f"Ошибка сканирования: {e}"
         finally:
             self.scan_running = False
+            self.last_scan_finished = datetime.datetime.now().isoformat(timespec="seconds")
         await self.broadcast({"type": "scan_progress", "running": False, "scanned": self.scanned})
         if failure:
             await self.broadcast({"type": "error", "message": failure})
@@ -219,7 +222,7 @@ class Hub:
             error = f"Ошибка применения: {e}"
         finally:
             self.applying = False
-        msg = {"type": "apply_result", "done": 0, "failed": [], "removed_dirs": [], "moved": 0, "links": 0}
+        msg = {"type": "apply_result", "done": 0, "failed": [], "removed_dirs": [], "moved": 0, "moved_dirs": 0, "links": 0}
         if result is None and holder.get("run_id") is not None:
             try:  # что успело записаться в журнал
                 result = applier._result(self.conn, holder["run_id"])
@@ -227,7 +230,7 @@ class Hub:
                 log.exception("Не удалось прочитать журнал")
         if result is not None:
             msg.update(done=result.done, failed=result.failed, removed_dirs=result.removed_dirs,
-                       moved=result.moved, links=result.links)
+                       moved=result.moved, moved_dirs=result.moved_dirs, links=result.links)
         if error:
             msg["error"] = error
         await self.broadcast(msg)
@@ -448,6 +451,17 @@ class Hub:
                 path = self._file_path(m["file_id"])
                 self._start_dirsize(ws, req, path)
                 return
+            if t == "debug.info":
+                pend = None if self.applying else applier.pending_run(self.conn)
+                return await self.send(ws, {
+                    "type": "debug", "req": req, "schema_version": db.SCHEMA_VERSION,
+                    "scan": {"running": self.scan_running, "scanned": self.scanned,
+                             "last_finished": self.last_scan_finished},
+                    "applying": self.applying,
+                    "pending_run": None if pend is None else {"run_id": pend[0], "remaining": pend[1]}})
+            if t == "shell.dirsize.cancel":  # окно свойств закрыли: обход папки больше не нужен
+                self.cancel_dirsize(ws)
+                return await ack()
             if t == "tree.expand":
                 if self.applying:
                     return await err(BUSY_APPLY)

@@ -230,7 +230,7 @@ button:hover { border-color: var(--accent); }
 }
 .flight { display: flex; align-items: center; padding: 0 8px; background: var(--panel); border: 1px solid var(--accent); border-radius: 5px; font-size: 12px; overflow: hidden; white-space: nowrap; }
 .toast {
-  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 3500;
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 4500;
   padding: 8px 16px; border-radius: 6px; background: var(--danger); color: #fff;
 }
 
@@ -364,3 +364,34 @@ button:hover { border-color: var(--accent); }
 }
 @keyframes apply-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .apply-spinner { animation: none; } }
+
+/* ---------- свойства, справка, отладка ---------- */
+#help-btn { width: 30px; height: 30px; padding: 0; border-radius: 50%; font-weight: 700; flex: none; }
+.props-title, .help-title { font-size: 16px; font-weight: 600; margin-bottom: 12px; overflow-wrap: anywhere; }
+.modal.props { width: min(560px, calc(100vw - 32px)); }
+.props-grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin-bottom: 16px; }
+.props-label { color: var(--muted); }
+.props-value { min-width: 0; overflow-wrap: anywhere; }
+.props-path { user-select: text; cursor: text; font-family: Consolas, "Courier New", monospace; font-size: 12px; }
+.props-sizebox { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.props-spinner {
+  width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: apply-spin 0.9s linear infinite;
+}
+.props-spinner[hidden] { display: none; }
+.props-buttons { flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) { .props-spinner { animation: none; } }
+.help-body { max-height: calc(100vh - 260px); overflow: auto; padding-right: 6px; margin-bottom: 14px; }
+.help-h { margin: 14px 0 6px; font-size: 14px; color: var(--accent); }
+.help-section:first-child .help-h { margin-top: 0; }
+.help-section ul { margin: 0; padding-left: 20px; }
+.help-section li { margin-bottom: 4px; }
+.help-buttons { justify-content: space-between; }
+.help-debug { margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+.help-debug[hidden] { display: none; }
+.help-debug-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin-bottom: 12px; }
+.help-debug-k { color: var(--muted); }
+.shutdown-screen {
+  position: fixed; inset: 0; z-index: 6000; display: flex; align-items: center; justify-content: center;
+  background: var(--bg); color: var(--text); font-size: 22px; text-align: center; padding: 24px;
+}

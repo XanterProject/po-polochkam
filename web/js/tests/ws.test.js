@@ -77,3 +77,39 @@ test("ws pending requests rejected on close", async () => {
   try { await p; } catch (e) { err = e.message; }
   assertEq(err !== null, true);
 });
+
+test("ws resolves stat, dirsize and debug answers by req", async () => {
+  const { conn, instances } = setup();
+  const ws = instances[0];
+  ws.serverSend(snap);
+  const p1 = conn.send("shell.stat", { file_id: 1 });
+  const p2 = conn.send("shell.dirsize", { file_id: 1 });
+  const p3 = conn.send("debug.info");
+  const [r1, r2, r3] = ws.sent.map((m) => m.req);
+  ws.serverSend({ type: "debug", req: r3, schema_version: 2 });
+  ws.serverSend({ type: "dirsize", req: r2, size: 5, files: 1, dirs: 0 });
+  ws.serverSend({ type: "stat", req: r1, name: "a" });
+  assertEq([(await p1).name, (await p2).size, (await p3).schema_version], ["a", 5, 2]);
+});
+
+test("ws stop(): no reconnect after close and no close event", () => {
+  const { conn, instances, timers } = setup();
+  let closes = 0;
+  conn.on("close", () => closes++);
+  instances[0].serverSend(snap);
+  conn.stop();
+  instances[0].serverClose();
+  assertEq(timers.length, 0);
+  assertEq(closes, 0);
+  assertEq(instances.length, 1);
+});
+
+test("ws stop() cancels an already scheduled reconnect", () => {
+  const { conn, instances, timers } = setup();
+  instances[0].serverSend(snap);
+  instances[0].serverClose();
+  assertEq(timers.length, 1);
+  conn.stop();
+  timers[0].fn();
+  assertEq(instances.length, 1);
+});

@@ -40,12 +40,20 @@ test("formatCount: разделитель тысяч по-русски", () => {
 });
 
 test("summaryText: текст подтверждения", () => {
-  const t = summaryText({ moves: 12, to_trash: 3, to_unsorted: 4, links: 2, rmdirs: 5 });
+  const t = summaryText({ moves: 12, dirs: 3, to_trash: 3, to_unsorted: 4, links: 2, rmdirs: 5, skipped_dirs: 0 });
   assertEq(t,
-    "Будет перемещено 12 файлов, из них 3 в !УДАЛЕНИЕ!, 4 в „Не распределённое“; ярлыков 2; будет удалено пустых папок 5.\n" +
+    "Будет перемещено 12 файлов и 3 папки, из них 3 в !УДАЛЕНИЕ!, 4 в „Не распределённое“; ярлыков 2; будет удалено пустых папок 5.\n" +
     "УВЕРЕНЫ? Данное действие не обратимо.");
-  assertEq(summaryText({ moves: 1, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 }).startsWith("Будет перемещено 1 файл, "), true);
-  assertEq(summaryText({ moves: 22, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 }).startsWith("Будет перемещено 22 файла, "), true);
+  const one = { moves: 1, dirs: 1, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 };
+  assertEq(summaryText(one).startsWith("Будет перемещено 1 файл и 1 папка, "), true);
+  assertEq(summaryText({ ...one, moves: 22, dirs: 5 }).startsWith("Будет перемещено 22 файла и 5 папок, "), true);
+  assertEq(summaryText({ ...one, dirs: undefined }).startsWith("Будет перемещено 1 файл и 0 папок, "), true);
+});
+
+test("summaryText: предупреждение о папках, которые не будут перенесены", () => {
+  const t = summaryText({ moves: 2, dirs: 1, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0, skipped_dirs: 2 });
+  assertEq(t.endsWith("Папок не будет перенесено: 2 — внутри них лежит папка назначения.\nУВЕРЕНЫ? Данное действие не обратимо."), true);
+  assertEq(summaryText({ moves: 2, dirs: 1, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0, skipped_dirs: 0 }).includes("Папок не будет"), false);
 });
 
 test("resumeText: формы слова «операция»", () => {
@@ -63,4 +71,6 @@ test("clampInterval: 1..120, мусор -> null", () => {
 test("nothingToApply", () => {
   assertEq(nothingToApply({ moves: 0, links: 0, rmdirs: 0 }), true);
   assertEq(nothingToApply({ moves: 0, links: 1, rmdirs: 0 }), false);
+  assertEq(nothingToApply({ moves: 0, dirs: 2, links: 0, rmdirs: 0 }), false);
+  assertEq(nothingToApply({ moves: 0, dirs: 0, links: 0, rmdirs: 0, skipped_dirs: 3 }), true);
 });

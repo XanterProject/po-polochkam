@@ -252,7 +252,7 @@ def test_apply_end_to_end(share, cdp_page):
         logs = os.path.join(os.path.dirname(share["db"]), "logs")
         log_text = "".join(_read(os.path.join(logs, f)) for f in sorted(os.listdir(logs))) if os.path.isdir(logs) else ""
         assert cdp.eval("document.querySelector('.report-done').textContent") == (
-            "Перемещено файлов: 10, ярлыков: 1, удалено папок: 10"), report + "\n" + log_text
+            "Перемещено файлов: 10, папок: 0, ярлыков: 1, удалено папок: 10"), report + "\n" + log_text
         assert cdp.eval("!!document.querySelector('.report-table')") is False  # ошибок нет
         _press(cdp, ".apply-report .modal-ok")
         _w(cdp, "document.querySelectorAll('.modal-backdrop').length === 0", "отчёт закрыт")
@@ -335,7 +335,7 @@ def test_apply_report_shows_failures(share, cdp_page):
             _w(cdp, "!!document.querySelector('.modal-backdrop.open .modal.danger')", "подтверждение")
             _press(cdp, ".modal-backdrop.open .modal-ok")
             _w(cdp, "!!document.querySelector('.apply-report')", "отчёт")
-        assert cdp.eval("document.querySelector('.report-done').textContent").startswith("Перемещено файлов: 9, ярлыков: 0")
+        assert cdp.eval("document.querySelector('.report-done').textContent").startswith("Перемещено файлов: 9, папок: 0, ярлыков: 0")
         assert cdp.eval("document.querySelector('.report-failed').textContent") == "Не выполнено: 1"
         assert cdp.eval("[...document.querySelectorAll('.report-table th')].map((t) => t.textContent)") == ["Откуда", "Куда", "Причина"]
         row = cdp.eval("[...document.querySelectorAll('.report-table tbody tr')].map((r) => [...r.children].map((c) => c.textContent))")

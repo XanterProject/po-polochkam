@@ -434,12 +434,11 @@ export function createCanvas(el, store, camera, conn) {
 
   el.addEventListener("dblclick", async (e) => {
     if (paused) return;
-    // папка в пустоте полотна — показать её в панели
+    // двойной клик по карточке (файл или папка, в группе или в пустоте) — окно свойств
     const card = e.target.closest && e.target.closest(".card-file");
     const fid = card ? +card.dataset.id : nodeOf(e.target) ? null : api.fileAt(localPt(e));
     if (fid !== null && fid !== undefined) {
-      const f = store.file(fid);
-      if (f && f.kind === "dir" && (f.group_id ?? null) === null && api.onOpenFolder) api.onOpenFolder(fid);
+      if (store.file(fid) && api.onOpenCard) api.onOpenCard(fid);
       return;
     }
     // target после setPointerCapture — сам el, поэтому попадание считаем по раскладке
@@ -457,7 +456,7 @@ export function createCanvas(el, store, camera, conn) {
   const api = {
     onBackgroundDrag: null, // (pointerEvent, localPt) => boolean — выделение рамкой
     onBackgroundClick: null, // () => void — клик (без перетаскивания) по пустому месту
-    onOpenFolder: null, // (fileId) => void — двойной клик по папке в пустоте
+    onOpenCard: null, // (fileId) => void — двойной клик по карточке файла или папки
     isSelected: null, // (fileId) => boolean — подсветка выделенных карточек
     groupAt: (screenPt) => deepestAt(screenPt, "group"),
     fileAt: (screenPt) => (camera.get().zoom < LOD_ZOOM ? null : deepestAt(screenPt, "file")),

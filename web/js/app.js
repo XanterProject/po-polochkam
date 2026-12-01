@@ -9,6 +9,8 @@ import { attachContextMenus } from "./menu.js";
 import { createTagsBar, attachChipDetach } from "./tagsbar.js";
 import { createQuiz } from "./quiz.js";
 import { createApply } from "./apply.js";
+import { createProps } from "./props.js";
+import { createHelp } from "./help.js";
 
 function showFatal(text) {
   let el = document.getElementById("fatal-error");
@@ -43,7 +45,8 @@ const selection = createSelection();
 const sidebar = createSidebar({ store, selection, conn, overlayRoot: document.getElementById("overlay-root") });
 canvas.isSelected = (id) => selection.has(id);
 canvas.onBackgroundClick = () => selection.clear();
-canvas.onOpenFolder = (id) => sidebar.reveal(id);
+const props = createProps({ store, conn, overlayRoot: document.getElementById("overlay-root") });
+canvas.onOpenCard = (id) => props.open(id);
 selection.onChange(() => canvas.render());
 attachRubberBand({ el: document.getElementById("canvas"), canvas, camera, selection });
 bindEscape(selection);
@@ -57,7 +60,7 @@ const dnd = createDnd({
   listIds: sidebar.ids,
 });
 attachContextMenus({
-  store, conn, selection, canvas, dnd,
+  store, conn, selection, canvas, dnd, props, sidebar,
   canvasEl: document.getElementById("canvas"),
   listEl: document.getElementById("unsorted-list"),
   overlayRoot: document.getElementById("overlay-root"),
@@ -72,7 +75,9 @@ const apply = createApply({
   scanEl: document.getElementById("scan-indicator"),
   overlayRoot: document.getElementById("overlay-root"),
 });
-window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply };
+const help = createHelp({ store, conn, overlayRoot: document.getElementById("overlay-root") });
+document.getElementById("help-btn").addEventListener("click", () => help.open());
+window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply, props, help };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {

@@ -1,5 +1,7 @@
 // Соединение с сервером: req/ack, подписки, автопереподключение 1→2→5 с.
 const DELAYS = [1000, 2000, 5000];
+// сообщения, которыми сервер отвечает на запрос с тем же req
+const ANSWERS = new Set(["ack", "error", "picked", "stat", "dirsize", "debug"]);
 
 export function connect(opts = {}) {
   const url = opts.url || `ws://${location.host}/ws`;
@@ -12,6 +14,7 @@ export function connect(opts = {}) {
   let ready = false; // открыто и получен snapshot
   let attempt = 0;
   let reqId = 0;
+  let stopped = false; // после stop() не переподключаемся
 
   const emit = (type, msg) => {
     for (const fn of handlers.get(type) || []) {
@@ -26,6 +29,7 @@ export function connect(opts = {}) {
   const raw = (type, payload, req) => ws.send(JSON.stringify({ ...payload, type, req }));
 
   function open() {
+    if (stopped) return;
     ws = new WS(url);
     ws.onopen = () => emit("open", {});
     ws.onmessage = (ev) => {
@@ -44,7 +48,7 @@ export function connect(opts = {}) {
         for (const it of q) raw(it.type, it.payload, it.req);
         return;
       }
-      if ((msg.type === "ack" || msg.type === "error" || msg.type === "picked") && pending.has(msg.req)) {
+      if (ANSWERS.has(msg.type) && pending.has(msg.req)) {
         const p = pending.get(msg.req);
         pending.delete(msg.req);
         if (msg.type === "error") p.reject(new Error(msg.message));
@@ -57,6 +61,7 @@ export function connect(opts = {}) {
       for (const p of pending.values()) p.reject(new Error("Соединение потеряно"));
       pending.clear();
       queue = [];
+      if (stopped) return;
       emit("close", { attempt });
       const d = DELAYS[Math.min(attempt, DELAYS.length - 1)];
       attempt++;
@@ -83,5 +88,14 @@ export function connect(opts = {}) {
       handlers.get(type).add(fn);
     },
     isReady: () => ready,
+    // Конец работы (программа выключена): новых попыток соединения не будет.
+    stop() {
+      stopped = true;
+      try {
+        if (ws) ws.close();
+      } catch {
+        // уже закрыт
+      }
+    },
   };
 }

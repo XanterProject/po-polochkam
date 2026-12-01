@@ -20,6 +20,29 @@ test("multi-file menu: only 4, 5, 6 active", () => {
   assertEq(items.map((i) => !!i.disabled), [true, true, true, false, false, false]);
 });
 
+test("dir menu: tree-visible folder has «Показать в дереве», digits follow the list", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: true });
+  assertEq(summary(items), [
+    "1:Показать в дереве", "2:Свойства", "3:Сбросить в нераспределённое", "4:Удалить (в !УДАЛЕНИЕ!)", "5:Копировать путь",
+  ]);
+  assertEq(items.map((i) => i.id), ["showInTree", "properties", "unassign", "trash", "copyPath"]);
+});
+
+test("dir menu: folder in a group or in the void has no «Показать в дереве»; digits renumber", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: false });
+  assertEq(summary(items), ["1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Копировать путь"]);
+});
+
+test("dir menu: multi-selection disables tree and properties like the file menu", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 3, treeVisible: true });
+  assertEq(items.map((i) => !!i.disabled), [true, true, false, false, false]);
+  const calls = [];
+  const f = menuFor("dir", { id: 4 }, store(), { count: 1, treeVisible: true, act: (n, e) => calls.push([n, e.id]) });
+  f[0].action();
+  f[1].action();
+  assertEq(calls, [["showInTree", 4], ["properties", 4]]);
+});
+
 test("group menu: digits and labels, collapse toggle", () => {
   const g = { id: 5, kind: "user", name: "Г" };
   assertEq(summary(menuFor("group", g, store(), {})), [

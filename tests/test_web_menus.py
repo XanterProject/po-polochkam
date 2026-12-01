@@ -190,7 +190,12 @@ def test_file_menu_sidebar_digits_and_clicks(page):
             "Открыть файл1", "Открыть путь2", "Свойства3", "Сбросить в нераспределённое4", "Удалить5", "Копировать путь6"]
         _key(cdp, digit)
         _w(cdp, NO_MENU)
-    assert [c[0] for c in _calls(shell, base + 3, cdp)[base:]] == ["open", "reveal", "properties"]
+    # «Свойства» теперь окно в браузере (файлы демо-данных на диске не существуют — вместо окна тост);
+    # Windows-диалог открывается кнопкой внутри окна (test_web_help)
+    _w(cdp, "!!document.querySelector('.toast')", "тост: свойства недоступны")
+    assert cdp.eval("document.querySelector('.toast').textContent") == "Файл не найден"
+    assert not cdp.eval("document.querySelector('.modal.props')")
+    assert [c[0] for c in _calls(shell, base + 2, cdp)[base:]] == ["open", "reveal"]
     path = cdp.eval(f"window.__app.store.file({fid}).path")
     assert all(c[1] == path for c in shell.calls[base:])
     assert cdp.eval("window.__app.selection.ids()") == [fid]  # правый клик выделил файл
@@ -198,7 +203,7 @@ def test_file_menu_sidebar_digits_and_clicks(page):
     _right_click(cdp, *_row(cdp))
     _menu(cdp)
     _click_el(cdp, ".ctx-item", dx=20)
-    assert [c[0] for c in _calls(shell, base + 4, cdp)][-1] == "open"
+    assert [c[0] for c in _calls(shell, base + 3, cdp)][-1] == "open"
     # Esc и клик снаружи закрывают
     _right_click(cdp, *_row(cdp))
     _menu(cdp)

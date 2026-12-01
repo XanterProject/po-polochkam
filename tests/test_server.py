@@ -234,7 +234,7 @@ def test_scan_apply_and_shell(make_client, shell, tmp_path):
 
             ws.send_json({"type": "apply.run", "req": 9, "token": preview_token(ws)})
             res = recv_type(ws, "apply_result")
-            assert res["failed"] == [] and res["done"] >= 1
+            assert res["failed"] == [] and res["done"] >= 1 and res["moved_dirs"] == 0
             recv_type(ws, "snapshot")
             assert (dest / "Г" / "a.txt").exists() and not (src / "a.txt").exists()
         finally:
@@ -1245,3 +1245,64 @@ def test_group_update_passes_parent_and_size(client):
         assert recv_type(ws, "error")["req"] == 8  # в свою подгруппу нельзя
     finally:
         ws.__exit__(None, None, None)
+
+
+def test_debug_info_reply(make_client):
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "debug.info", "req": 7})
+            m = recv_type(ws, "debug")
+            assert m["req"] == 7 and m["schema_version"] == db.SCHEMA_VERSION
+            assert m["scan"] == {"running": False, "scanned": 0, "last_finished": None}
+            assert m["applying"] is False and m["pending_run"] is None
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_debug_info_last_scan_and_pending_run(make_client, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            set_paths(ws, 1, sources=[str(src)])
+            snap = recv_type(ws, "snapshot")
+            while not snap["files"]:
+                ws.send_json({"type": "scan.now"})
+                snap = recv_type(ws, "snapshot")
+            ws.send_json({"type": "debug.info", "req": 8})
+            m = recv_type(ws, "debug")
+            assert m["scan"]["running"] is False
+            assert isinstance(m["scan"]["last_finished"], str) and "T" in m["scan"]["last_finished"]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_shell_dirsize_cancel_stops_walk_and_sends_nothing(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    seen = {}
+
+    def fake_dir_size(path, cancelled=lambda: False):
+        started.set()
+        release.wait(10)
+        seen["cancelled"] = cancelled()
+        return None if cancelled() else (1, 1, 1)
+
+    monkeypatch.setattr(real_shell, "dir_size", fake_dir_size)
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "shell.dirsize", "req": 1, "file_id": folder["id"]})
+            assert started.wait(10)
+            ws.send_json({"type": "shell.dirsize.cancel", "req": 2})
+            assert recv_type(ws, "ack")["req"] == 2
+            release.set()
+            time.sleep(0.3)
+            assert seen["cancelled"] is True
+            assert not [x for x in _until_marker(ws, 99) if x["type"] == "dirsize"]
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)

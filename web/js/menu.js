@@ -9,6 +9,19 @@ const rootEl = () => document.getElementById("overlay-root") || document.body;
 export function menuFor(kind, entity, store, ctx = {}) {
   const act = (name) => () => ctx.act && ctx.act(name, entity);
   const item = (hotkey, label, name, disabled = false) => ({ hotkey, label, id: name, action: act(name), disabled });
+  if (kind === "dir") {
+    // «Показать в дереве» — только у нераспределённой папки, видимой в дереве (не в группе и не в пустоте)
+    const multi = (ctx.count || 1) > 1;
+    const rows = [];
+    if (ctx.treeVisible) rows.push(["Показать в дереве", "showInTree", multi]);
+    rows.push(
+      ["Свойства", "properties", multi],
+      ["Сбросить в нераспределённое", "unassign", false],
+      ["Удалить (в !УДАЛЕНИЕ!)", "trash", false],
+      ["Копировать путь", "copyPath", false],
+    );
+    return rows.map(([label, name, off], i) => item(i + 1, label, name, off));
+  }
   if (kind === "file") {
     const multi = (ctx.count || 1) > 1;
     return [
@@ -140,7 +153,7 @@ export function openMenu(screenPt, items) {
 }
 
 // ---------- обвязка: события, действия ----------
-export function attachContextMenus({ store, conn, selection, canvas, canvasEl, listEl, dnd, overlayRoot }) {
+export function attachContextMenus({ store, conn, selection, canvas, canvasEl, listEl, dnd, overlayRoot, props, sidebar }) {
   const toast = (text, kind) => showToast(text, overlayRoot, undefined, kind);
   const fail = (e) => toast(e && e.message ? e.message : String(e));
   const send = (type, payload) => conn.send(type, payload).catch(fail);
@@ -184,7 +197,8 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
   const actions = {
     openFile: (f) => send("shell.open", { file_id: f.id }),
     reveal: (f) => send("shell.reveal", { file_id: f.id }),
-    properties: (f) => send("shell.properties", { file_id: f.id }),
+    properties: (f) => props && props.open(f.id),
+    showInTree: (f) => sidebar && sidebar.reveal(f.id),
     unassign: (_f, ids) => dnd.assignFiles(ids, null),
     trash: (_f, ids) => {
       const t = trashGroup();
@@ -217,6 +231,10 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
         .then(() => revealNewLink(known, g.id, container), fail);
     },
     async disband(g) {
+      // пустую группу расформировываем сразу: терять нечего
+      const empty = !store.groupFileCount(g.id) && !store.childGroups(g.id).length && !store.groupLinks(g.id).length
+        && !store.links().some((l) => l.target_group_id === g.id); // ярлыки на неё тоже исчезнут
+      if (empty) return send("group.disband", { id: g.id });
       const where = g.parent_id != null ? "в родительскую группу" : "в нераспределённые";
       const ok = await modal.confirm(`Расформировать группу „${g.name}“? Файлы перейдут ${where}`, { danger: true, okLabel: "Расформировать" });
       if (ok) send("group.disband", { id: g.id });
@@ -229,6 +247,7 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
   function show(e, kind, entity, ids) {
     const items = menuFor(kind, entity, store, {
       count: ids ? ids.length : 1,
+      treeVisible: kind === "dir" && !store.isPlaced(entity.id),
       act: (name, ent) => actions[name](ent, ids),
     });
     openMenu({ x: e.clientX, y: e.clientY }, items);
@@ -241,7 +260,7 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
       selection.set([id]);
       selection.setAnchor(id);
     }
-    show(e, "file", f, selection.ids().filter((i) => store.file(i)));
+    show(e, f.kind === "dir" ? "dir" : "file", f, selection.ids().filter((i) => store.file(i)));
   }
 
   canvasEl.addEventListener("contextmenu", (e) => {

@@ -169,10 +169,10 @@ test("canDropGroup: not self, descendant, parent or trash", () => {
     [false, false, false, true, false, false, false, true, true, false]);
 });
 
-test("dblclick on a void folder card opens it in the sidebar; no new group prompt", async () => {
+test("dblclick on any file or folder card (void or in a group) opens properties; no new group prompt", async () => {
   const t = setup({ groups: [group(1, "G", null, { x: 400, y: 0 })], files: [vfile(1, "П", 100, 100, { kind: "dir" }), vfile(2, "f", 100, 200), { ...file(3, "В", 1), kind: "dir" }] });
   const opened = [];
-  t.canvas.onOpenFolder = (id) => opened.push(id);
+  t.canvas.onOpenCard = (id) => opened.push(id);
   try {
     await frames();
     const modals = document.querySelectorAll(".modal").length; // модалка прошлого теста может ещё закрываться
@@ -180,7 +180,7 @@ test("dblclick on a void folder card opens it in the sidebar; no new group promp
     fire(1);
     fire(2);
     fire(3);
-    assertEq(opened, [1]);
+    assertEq(opened, [1, 2, 3]);
     assertEq(document.querySelectorAll(".modal").length, modals);
   } finally {
     t.done();
