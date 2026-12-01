@@ -1071,3 +1071,83 @@ def test_dirsize_unexpected_exception_gives_error_with_req(make_client, monkeypa
             assert e["req"] == 3
         finally:
             ws.__exit__(None, None, None)
+
+
+# ---------------------------------------------------------------- запуск без окна
+def test_wait_ready_succeeds_when_probe_turns_true():
+    calls = {"n": 0}
+
+    def probe():
+        calls["n"] += 1
+        return calls["n"] >= 3
+
+    t = [0.0]
+    assert main_module.wait_ready(probe, 20, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s)) is True
+    assert calls["n"] == 3
+
+
+def test_wait_ready_times_out_after_20_seconds_of_fake_clock():
+    t = [0.0]
+    assert main_module.wait_ready(lambda: False, 20, clock=lambda: t[0],
+                                  sleep=lambda s: t.__setitem__(0, t[0] + s)) is False
+    assert 20 <= t[0] < 21
+
+
+def test_wait_ready_cancelled():
+    assert main_module.wait_ready(lambda: True, 20, cancelled=lambda: True) is False
+
+
+def test_show_error_message_text_and_icon(monkeypatch):
+    got = []
+    main_module.show_error("порт занят", r"C:\x\server.log", box=lambda text, title: got.append((text, title)))
+    assert got == [(r"Сортировщик не запустился: порт занят. Подробности: C:\x\server.log", "Сортировщик")]
+
+
+def test_setup_logging_writes_file(monkeypatch, tmp_path):
+    import logging
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    old = logging.getLogger().handlers[:]
+    old_hook = main_module.sys.excepthook
+    try:
+        path = main_module.setup_logging()
+        logging.getLogger("sorter").warning("hello-log")
+        for h in logging.getLogger().handlers:
+            h.flush()
+        assert path == str(tmp_path / "FileSorter" / "logs" / "server.log")
+        assert "hello-log" in open(path, encoding="utf-8").read()
+    finally:
+        for h in logging.getLogger().handlers[:]:
+            if h not in old:
+                logging.getLogger().removeHandler(h)
+                h.close()
+        main_module.sys.excepthook = old_hook
+
+
+def test_main_reports_port_busy_with_box(monkeypatch, tmp_path):
+    import socket
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(main_module, "running_instance", lambda: False)
+    real_wait = main_module.wait_ready
+    monkeypatch.setattr(main_module, "wait_ready",
+                        lambda **k: real_wait(probe=lambda: False, timeout=5, **k))
+    monkeypatch.setattr(main_module.webbrowser, "open", lambda *a: None)
+    boxes = []
+    monkeypatch.setattr(main_module, "_message_box", lambda t, ti: boxes.append(t))
+    monkeypatch.setattr(main_module, "show_error",
+                        lambda reason, path, box=None: boxes.append((reason, path)))
+    s = socket.socket()
+    s.bind((main_module.HOST, 0))
+    s.listen(1)
+    monkeypatch.setattr(main_module, "PORT", s.getsockname()[1])
+    old = main_module.logging.getLogger().handlers[:]
+    try:
+        assert main_module.main() == 1
+    finally:
+        s.close()
+        for h in main_module.logging.getLogger().handlers[:]:
+            if h not in old:
+                main_module.logging.getLogger().removeHandler(h)
+                h.close()
+    assert len(boxes) == 1 and "порт" in boxes[0][0]
+    assert boxes[0][1].endswith("server.log")

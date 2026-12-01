@@ -14,4 +14,6 @@ if errorlevel 1 (
   )
   type nul > ".venv\.req-installed"
 )
-".venv\Scripts\python.exe" -m sorter.main
+rem no console window: server runs under pythonw and writes %LOCALAPPDATA%\FileSorter\logs\server.log
+start "" "%~dp0.venv\Scripts\pythonw.exe" -m sorter.main
+exit /b 0
