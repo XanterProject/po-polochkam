@@ -195,3 +195,20 @@ def test_dir_size_counts_and_cancel(tmp_path):
     assert shell.dir_size(str(tmp_path), lambda: True) is None
     with pytest.raises(FileNotFoundError):
         shell.dir_size(str(tmp_path / "нет"))
+
+
+def test_dir_size_skips_junctions(tmp_path):
+    import subprocess
+
+    from sorter import shell
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "f.bin").write_bytes(b"1234")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "own.bin").write_bytes(b"12")
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "j"), str(real)], capture_output=True)
+    if r.returncode != 0:
+        pytest.skip("junction не создаётся")
+    assert shell.dir_size(str(root)) == (2, 1, 0)

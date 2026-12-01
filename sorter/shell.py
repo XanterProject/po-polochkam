@@ -9,7 +9,7 @@ import stat as stat_module
 import subprocess
 import threading
 
-from .applier import _long
+from .paths import long_path as _long
 
 
 def _require_exists(path: str) -> str:
@@ -163,12 +163,15 @@ def dir_size(path: str, cancelled=lambda: False):
                     if cancelled():
                         return None
                     try:
+                        st = e.stat(follow_symlinks=False)
+                        if getattr(st, "st_file_attributes", 0) & stat_module.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue  # junction/symlink: не раскрываем и не считаем
                         if e.is_dir(follow_symlinks=False):
                             dirs += 1
                             stack.append(os.path.join(d, e.name))
                         else:
                             files += 1
-                            size += e.stat(follow_symlinks=False).st_size
+                            size += st.st_size
                     except OSError:
                         continue
         except OSError:

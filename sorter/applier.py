@@ -13,9 +13,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Protocol
 
+from .paths import LONG_PATH_LIMIT, long_path as _long  # noqa: F401
 from .planner import Plan, unique_path
 
-LONG_PATH_LIMIT = 240
 
 
 class FsOps(Protocol):
@@ -24,16 +24,6 @@ class FsOps(Protocol):
     def rmdir(self, path: str) -> bool: ...
     def ensure_dir(self, path: str) -> None: ...
     def exists(self, path: str) -> bool: ...
-
-
-def _long(path: str) -> str:
-    """Префикс длинных путей — только для вызова ОС (в БД/журнале пути обычные)."""
-    if len(path) <= LONG_PATH_LIMIT or path.startswith("\\\\?\\"):
-        return path
-    p = ntpath.normpath(path)
-    if p.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + p[2:]
-    return "\\\\?\\" + ntpath.abspath(p)
 
 
 class RealFs:

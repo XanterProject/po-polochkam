@@ -990,3 +990,84 @@ def test_snapshot_has_tree_fields(make_client, tmp_path):
             assert {"kind", "parent_id", "loaded", "x", "y"} <= set(snap["files"][0])
         finally:
             ws.__exit__(None, None, None)
+
+
+# ---------- ревью задачи 5 ----------
+
+def test_queued_expand_does_not_freeze_client(make_client, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    real = scanner.scan
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(10)
+        return scanner.ScanResult()
+
+    with make_client(start_scanner=True) as c:
+        monkeypatch.setattr(scanner, "scan", slow)
+        ws, _ = connect(c)
+        try:
+            assert started.wait(10)
+            src, dest = tmp_path / "src", tmp_path / "dest"
+            (src / "П").mkdir(parents=True)
+            dest.mkdir()
+            hub = c.app.state.hub
+            hub.state.set_settings(sources=[str(src)], destination=str(dest))
+            real(hub.conn, [str(src)], str(dest))
+            fid = next(f["id"] for f in hub.state.file_dicts() if f["kind"] == "dir")
+            ws.send_json({"type": "tree.expand", "req": 4, "file_id": fid})
+            assert recv_type(ws, "expand_wait")["req"] == 4
+            ws.send_json({"type": "group.create", "req": 5, "parent_id": None, "name": "Г", "x": 0, "y": 0})
+            assert recv_type(ws, "ack")["req"] == 5  # ответ пришёл, пока expand стоит в очереди
+            release.set()
+            assert recv_type(ws, "ack")["req"] == 4
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+
+
+def test_tree_expand_on_file_gives_russian_error(make_client, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "tree.expand", "req": 1, "file_id": folder["id"]})
+            recv_type(ws, "ack")
+            fid = next(f["id"] for f in hub.state.file_dicts() if f["kind"] == "file")
+            ws.send_json({"type": "tree.expand", "req": 2, "file_id": fid})
+            e = recv_type(ws, "error")
+            assert e["req"] == 2 and e["message"] == "Это не папка"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_app_shutdown_refused_while_scanning(make_client):
+    calls = []
+    with make_client() as c:
+        c.app.state.request_shutdown = lambda: calls.append(1)
+        hub = c.app.state.hub
+        ws, _ = connect(c)
+        try:
+            hub.scan_running = True
+            ws.send_json({"type": "app.shutdown", "req": 4})
+            e = recv_type(ws, "error")
+            assert e["req"] == 4 and e["message"] == "Идёт сканирование, подождите" and calls == []
+        finally:
+            hub.scan_running = False
+            ws.__exit__(None, None, None)
+
+
+def test_dirsize_unexpected_exception_gives_error_with_req(make_client, monkeypatch, tmp_path):
+    def boom(path, cancelled=lambda: False):
+        raise RuntimeError("сбой")
+
+    monkeypatch.setattr(real_shell, "dir_size", boom)
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "shell.dirsize", "req": 3, "file_id": folder["id"]})
+            e = recv_type(ws, "error")
+            assert e["req"] == 3
+        finally:
+            ws.__exit__(None, None, None)

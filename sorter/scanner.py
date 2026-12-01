@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .applier import _long
+from .paths import long_path as _long
 
 log = logging.getLogger(__name__)
 

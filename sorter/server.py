@@ -87,6 +87,7 @@ class Hub:
         # tree.expand, скан и применение пишут в БД со своих соединений — по одному
         self.db_lock = asyncio.Lock()
         self.dirsize_jobs: dict = {}  # ws -> (Event отмены, task)
+        self.expand_tasks: dict = {}  # ws -> set[task]
         self.app = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
@@ -234,7 +235,31 @@ class Hub:
 
     # ---------- дерево и свойства ----------
 
-    async def _expand(self, file_id, req, err, ack) -> None:
+    def _start_expand(self, ws, file_id, req) -> None:
+        """expand идёт фоновой задачей: пока он ждёт замок (скан), клиент не блокируется."""
+        tasks = self.expand_tasks.setdefault(ws, set())
+
+        async def job():
+            try:
+                await self._expand(ws, file_id, req)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.exception("Ошибка раскрытия папки")
+                await self.send(ws, {"type": "error", "req": req, "message": f"Внутренняя ошибка: {e}"})
+
+        task = asyncio.ensure_future(job())
+        tasks.add(task)
+        task.add_done_callback(lambda t: (tasks.discard(t), None))
+
+    def cancel_expands(self, ws) -> None:
+        for t in self.expand_tasks.pop(ws, set()):
+            t.cancel()
+
+    async def _expand(self, ws, file_id, req) -> None:
+        async def err(text):
+            await self.send(ws, {"type": "error", "req": req, "message": text})
+
         if self.conn.execute("SELECT 1 FROM files WHERE id=?", (file_id,)).fetchone() is None:
             return await err("Файл не найден")
 
@@ -245,6 +270,8 @@ class Hub:
             finally:
                 conn.close()
 
+        if self.db_lock.locked():
+            await self.send(ws, {"type": "expand_wait", "req": req})
         async with self.db_lock:  # ждёт, если идёт скан
             if self.applying:
                 return await err(BUSY_APPLY)
@@ -252,7 +279,7 @@ class Hub:
                 ids = await asyncio.to_thread(work)
             except (ValueError, OSError) as e:
                 return await err(str(e))
-        await ack()
+        await self.send(ws, {"type": "ack", "req": req})
         await self.broadcast(self._patch({"files": self.state.file_dicts(list(ids) + [file_id])}))
 
     def _start_dirsize(self, ws, req, path: str) -> None:
@@ -263,10 +290,12 @@ class Hub:
         async def job():
             try:
                 res = await asyncio.to_thread(shell_module.dir_size, path, cancel.is_set)
-            except OSError as e:
+            except Exception as e:  # noqa: BLE001
+                if not isinstance(e, OSError):
+                    log.exception("Ошибка подсчёта размера")
                 if not cancel.is_set():
                     text = "Файл не найден" if isinstance(e, FileNotFoundError) \
-                        else f"Не удалось посчитать размер: {e.strerror or e}"
+                        else f"Не удалось посчитать размер: {getattr(e, 'strerror', None) or e}"
                     await self.send(ws, {"type": "error", "req": req, "message": text})
                 return
             finally:
@@ -422,10 +451,12 @@ class Hub:
             if t == "tree.expand":
                 if self.applying:
                     return await err(BUSY_APPLY)
-                return await self._expand(m["file_id"], req, err, ack)
+                return self._start_expand(ws, m["file_id"], req)
             if t == "app.shutdown":
                 if self.applying:
                     return await err(BUSY_APPLY)
+                if self.scan_running:
+                    return await err(BUSY_SCAN)
                 await ack()
                 fn = getattr(self.app.state, "request_shutdown", None) if self.app else None
                 if fn is not None:
@@ -562,6 +593,7 @@ def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bo
         finally:
             hub.clients.discard(ws)
             hub.cancel_dirsize(ws)
+            hub.cancel_expands(ws)
 
     if os.path.isdir(web_dir):
         app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
