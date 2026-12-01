@@ -80,6 +80,18 @@ class _Entry:
     kind: str        # 'file' | 'dir'
     size: int
     mtime_ns: int
+    attrs: int = 0   # атрибуты Windows (для файлов): скрытый/системный
+
+
+# Служебные файлы, которые Проводник/Office кладут почти в любую папку: по ним одна
+# папка не узнаётся в другой.
+_SYSTEM_NAMES = frozenset({"desktop.ini", "thumbs.db", ".ds_store"})
+_HIDDEN_OR_SYSTEM = 0x2 | 0x4  # FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+
+
+def _system_name(name: str) -> bool:
+    n = name.lower()
+    return n in _SYSTEM_NAMES or n.startswith("~$")
 
 
 def _list_level(d: str, skip: Callable[[str], bool], failed: list[str],
@@ -105,7 +117,8 @@ def _list_level(d: str, skip: Callable[[str], bool], failed: list[str],
             continue
         if not e.is_file(follow_symlinks=False):
             continue  # ссылки и прочее не берём
-        out.append(_Entry(path, "file", st.st_size, st.st_mtime_ns))
+        out.append(_Entry(path, "file", st.st_size, st.st_mtime_ns,
+                          getattr(st, "st_file_attributes", 0) or 0))
         tick()
     return out
 
@@ -255,7 +268,8 @@ def scan(conn, sources: list[str], destination: str | None,
         return _anchor(path) or source_root
 
     snap = {r["id"]: r for r in conn.execute(
-        "SELECT id, path, source_root, rel_path, parent_id, group_id, x, y, kind, loaded FROM files")}
+        "SELECT id, path, source_root, rel_path, parent_id, group_id, x, y, kind, loaded, size, mtime_ns"
+        " FROM files")}
     known_keys = {_key(r["path"]) for r in snap.values()}
     for r in snap.values():
         if r["kind"] != "dir" or not r["loaded"]:
@@ -322,17 +336,29 @@ def scan(conn, sources: list[str], destination: str | None,
         if len(new_dirs) != 1:
             continue
         nd = new_dirs[0]
+        nd_key = _key(nd.path)
+        if any(_is_under(k, nd_key) for k in known_keys):
+            continue  # под новым путём уже есть записи: перепривязка столкнулась бы с ними
         try:
             nd_entries = _list_level(nd.path, skip, [], lambda: None)
         except OSError:
             continue
-        nd_names = {os.path.normcase(ntpath.basename(e.path)) for e in nd_entries}
+        meaningful = [e for e in nd_entries if not _system_name(ntpath.basename(e.path))
+                      and not (e.attrs & _HIDDEN_OR_SYSTEM)]
+        nd_names = {os.path.normcase(ntpath.basename(e.path)) for e in meaningful}
+        nd_files = {(os.path.normcase(ntpath.basename(e.path)), e.size, e.mtime_ns)
+                    for e in meaningful if e.kind == "file"}
         matches = []
         for lv in gone_lvs:
             lk = _key(lv.path)
-            child_names = {os.path.normcase(ntpath.basename(r["path"])) for r in snap.values()
-                           if _key(ntpath.dirname(r["path"])) == lk}
-            if child_names & nd_names:
+            kids = [r for r in snap.values() if _key(ntpath.dirname(r["path"])) == lk
+                    and not _system_name(ntpath.basename(r["path"]))]
+            child_names = {os.path.normcase(ntpath.basename(r["path"])) for r in kids}
+            file_match = any(r["kind"] == "file" and (os.path.normcase(ntpath.basename(r["path"])),
+                                                      r["size"], r["mtime_ns"]) in nd_files for r in kids)
+            # та же папка: совпал хотя бы один файл целиком (имя, размер, время)
+            # или на месте больше половины известных имён
+            if file_match or (child_names and 2 * len(child_names & nd_names) > len(child_names)):
                 matches.append(lv)
         if len(matches) != 1:
             continue  # неоднозначно — как обычная пропажа

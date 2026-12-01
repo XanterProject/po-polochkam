@@ -999,3 +999,69 @@ def test_items_moved_to_unsorted_belong_to_unsorted_root_after_apply_and_scan(tm
         assert conn.execute("SELECT COUNT(*) FROM files WHERE source_root=? AND substr(path,1,?)=?",
                             (src, len(uns), uns)).fetchone()[0] == 0
         scan(conn, [src], dest)
+
+
+def _rename_sub_setup(conn, src, names):
+    for n, text in names.items():
+        write(os.path.join(src, "sub", n), text)
+    scan(conn, [src], None)
+    sid = item_id(conn, "sub")
+    expand(conn, sid)
+    return sid
+
+
+def test_renamed_dir_sharing_only_desktop_ini_not_relinked(tmp_tree, conn):
+    src = tmp_tree["src"]
+    sid = _rename_sub_setup(conn, src, {"desktop.ini": "[x]", "Thumbs.db": "t"})
+    shutil.rmtree(os.path.join(src, "sub"))
+    write(os.path.join(src, "other", "desktop.ini"), "[x]")
+    write(os.path.join(src, "other", "Thumbs.db"), "t")
+    write(os.path.join(src, "other", "z.txt"))
+    r = scan(conn, [src], None)
+    assert sid in r.removed and r.relinked == []
+
+
+def test_renamed_dir_relinked_by_majority_of_names_without_file_match(tmp_tree, conn):
+    src = tmp_tree["src"]
+    sid = _rename_sub_setup(conn, src, {"c.txt": "c"})  # дети: b.txt, c.txt
+    shutil.move(os.path.join(src, "sub"), os.path.join(src, "moved"))
+    for n in ("b.txt", "c.txt"):  # содержимое изменилось: (имя, размер, время) не совпадает
+        write(os.path.join(src, "moved", n), "changed-" * 10)
+    r = scan(conn, [src], None)
+    assert sid in r.relinked and r.removed == []
+
+
+def test_renamed_dir_minority_names_without_file_match_not_relinked(tmp_tree, conn):
+    src = tmp_tree["src"]
+    sid = _rename_sub_setup(conn, src, {"c.txt": "c", "d.txt": "d"})  # b, c, d
+    shutil.rmtree(os.path.join(src, "sub"))
+    write(os.path.join(src, "other", "b.txt"), "different-size")
+    write(os.path.join(src, "other", "q.txt"))
+    r = scan(conn, [src], None)
+    assert sid in r.removed and r.relinked == []
+
+
+def test_dir_relink_skipped_when_known_record_under_new_path(tmp_tree, conn):
+    """Под новым путём уже есть известная запись: перепривязка дала бы конфликт UNIQUE
+    (и откат всего скана) — она пропускается, скан проходит."""
+    src = tmp_tree["src"]
+    sid = _rename_sub_setup(conn, src, {})
+    shutil.move(os.path.join(src, "sub"), os.path.join(src, "moved"))
+    stale = os.path.join(src, "moved", "b.txt")
+    g = make_group(conn)
+    conn.execute("INSERT INTO files(path, source_root, rel_path, name, ext, group_id) VALUES (?,?,?,?,?,?)",
+                 (stale, src, os.path.join("moved", "b.txt"), "b.txt", "txt", g))
+    conn.commit()
+    r = scan(conn, [src], None)
+    assert sid not in r.relinked
+    assert conn.execute("SELECT COUNT(*) FROM files WHERE path=?", (stale,)).fetchone()[0] == 1
+
+
+def test_relinked_dir_keeps_its_system_file_records(tmp_tree, conn):
+    src = tmp_tree["src"]
+    sid = _rename_sub_setup(conn, src, {"desktop.ini": "[x]"})
+    ini = item_id(conn, "desktop.ini")
+    shutil.move(os.path.join(src, "sub"), os.path.join(src, "moved"))
+    r = scan(conn, [src], None)
+    assert sid in r.relinked and r.removed == [] and r.added == []
+    assert item(conn, "desktop.ini")["id"] == ini
