@@ -469,9 +469,22 @@ def test_quiz_suggestions_not_clipped_by_scrolling_body(fresh_env, cdp_page):
       const last = items[items.length - 1];
       const b = last.getBoundingClientRect();
       const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-      const body = document.querySelector('.quiz-body').getBoundingClientRect();
       const sg = document.querySelector('.quiz-sugg');
       return { inView: b.top >= 0 && b.bottom <= innerHeight && b.left >= 0 && b.right <= innerWidth,
-        hitSelf: hit === last, noScroll: sg.scrollHeight <= sg.clientHeight, bodyBottom: body.bottom, itemBottom: b.bottom };
+        hitSelf: hit === last, noScroll: sg.scrollHeight <= sg.clientHeight };
     })()""")
     assert r["inView"] and r["hitSelf"] and r["noScroll"], r
+    # низкое окно: тело опроса прокручивается; список fixed следует за полем при изменении размера и прокрутке
+    follow = """(() => { const i = document.querySelector('.quiz-input').getBoundingClientRect();
+      const s = document.querySelector('.quiz-sugg').getBoundingClientRect();
+      return (Math.abs(s.top - (i.bottom + 4)) < 2 || Math.abs(s.bottom - (i.top - 4)) < 2) && Math.abs(s.left - i.left) < 2; })()"""
+    cdp.call("Emulation.setDeviceMetricsOverride", width=1000, height=300, deviceScaleFactor=1, mobile=False)
+    _w(cdp, "innerHeight === 300", "низкое окно")
+    _w(cdp, follow, "список следует за полем после изменения размера")
+    cdp.eval("document.querySelector('.quiz-body').scrollTop = 40")
+    assert cdp.eval("document.querySelector('.quiz-body').scrollTop") > 0, "тело не прокручивается"
+    _w(cdp, follow, "список следует за полем после прокрутки")
+    # и не обрезан прокручиваемым телом: элемент списка виден и принимает клики
+    assert cdp.eval("""(() => { const it = document.querySelector('.quiz-sugg-item'); const b = it.getBoundingClientRect();
+      return b.top >= 0 && b.bottom <= innerHeight && document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) === it; })()"""),         "список обрезан"
+    assert not cdp.errors, cdp.errors

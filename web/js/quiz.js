@@ -116,7 +116,11 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
       tip.classList.add("show");
     });
     pathEl.addEventListener("mouseleave", () => tip.classList.remove("show"));
-    const onResize = () => current() && fitPath();
+    const onResize = () => {
+      if (current()) fitPath();
+      placeSugg();
+    };
+    body.addEventListener("scroll", () => placeSugg()); // список fixed — следует за полем при прокрутке тела
     window.addEventListener("resize", onResize);
 
     // ---------- состояние файла ----------
@@ -198,11 +202,22 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
       if (suggEl.hidden) return;
       const r = input.getBoundingClientRect();
       suggEl.style.left = Math.max(8, r.left) + "px";
-      suggEl.style.top = r.bottom + 4 + "px";
-      suggEl.style.maxHeight = Math.max(60, innerHeight - r.bottom - 12) + "px";
+      const below = innerHeight - r.bottom - 12;
+      const above = r.top - 12;
+      if (below < 110 && above > below) { // внизу тесно — открываем над полем
+        suggEl.style.top = "auto";
+        suggEl.style.bottom = innerHeight - r.top + 4 + "px";
+        suggEl.style.maxHeight = Math.max(40, above) + "px";
+      } else {
+        suggEl.style.bottom = "auto";
+        suggEl.style.top = r.bottom + 4 + "px";
+        suggEl.style.maxHeight = Math.max(40, below) + "px";
+      }
     }
     function markSugg() {
       [...suggEl.children].forEach((n, i) => n.classList.toggle("focus", i === sugg.cur));
+      const n = suggEl.children[sugg.cur];
+      if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest" });
     }
     input.addEventListener("input", renderSugg);
 
