@@ -31,3 +31,19 @@ def add_file(conn):
         return cur.lastrowid
 
     return _add
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _reap_test_edge():
+    """После прогона снимает оставшиеся headless Edge с профилем во временной папке pytest.
+    Браузер пользователя не трогается: отбор по --headless и pytest-of в командной строке."""
+    yield
+    import subprocess
+    import sys
+    if sys.platform != "win32":
+        return
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+          "Where-Object { $_.CommandLine -match '--headless' -and $_.CommandLine -match 'pytest-of' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)

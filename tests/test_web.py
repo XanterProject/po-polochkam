@@ -143,6 +143,22 @@ class Cdp:
         return r["result"].get("value")
 
 
+def _close_browser(port):
+    """Browser.close через браузерную точку DevTools: Edge сам закрывает все свои процессы."""
+    try:
+        from websockets.sync.client import connect as ws_connect
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as r:
+            url = json.load(r)["webSocketDebuggerUrl"]
+        with ws_connect(url, open_timeout=3, close_timeout=1) as ws:
+            ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+            try:
+                ws.recv(timeout=3)
+            except Exception:  # noqa: BLE001 — браузер мог закрыть соединение раньше ответа
+                pass
+    except Exception:  # noqa: BLE001 — уже не отвечает: остаётся taskkill
+        pass
+
+
 @pytest.fixture
 def cdp_page(tmp_path):
     pytest.importorskip("websockets", minversion="11")
@@ -171,6 +187,7 @@ def cdp_page(tmp_path):
         yield cdp
         cdp.ws.close()
     finally:
+        _close_browser(port)
         # Edge порождает дочерние процессы: terminate() родителя их не закрывает,
         # поэтому дерево снимаем целиком, пока родитель жив
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
