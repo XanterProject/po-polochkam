@@ -171,7 +171,10 @@ def cdp_page(tmp_path):
         yield cdp
         cdp.ws.close()
     finally:
-        proc.terminate()
+        # Edge порождает дочерние процессы: terminate() родителя их не закрывает,
+        # поэтому дерево снимаем целиком, пока родитель жив
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
