@@ -377,6 +377,9 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     for f, desired, kind in pending_files:
         dst = unique_path(desired, not_self(taken_file, f))
         reserved.add(nrm(dst))
+        if dst == f["path"]:  # переименование упёрлось в конфликт: уже лежит под этим именем
+            in_place.append(f["path"])
+            continue
         moves.append(Op("move", f["path"], dst, f["id"]))
         kind_of[f["id"]] = kind
     # глубже по назначению — раньше: мелкая папка не займёт путь-предок глубокой
@@ -384,6 +387,10 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     for f, desired, kind in pending_dirs:
         dst = unique_path(desired, not_self(taken_dir, f), is_dir=True)
         reserved.add(nrm(dst))
+        if dst == f["path"]:  # переименование упёрлось в конфликт: уже лежит под этим именем
+            in_place.append(f["path"])
+            ancestors_into(nrm(f["path"]), kept_dirs)
+            continue
         ancestors_into(nrm(dst), implicit)
         moves.append(Op("move_dir", f["path"], dst, f["id"]))
         kind_of[f["id"]] = kind
@@ -554,7 +561,7 @@ def _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implici
             taken_future = {nrm(future(e["path"])) for e in items if e["id"] not in wanted_ids}
         return n in taken_future
 
-    in_place_n = [(p, nrm(p)) for p in in_place]
+    in_place_n = [nrm(p) for p in in_place]
     planned: list[Op] = []
     for f in cands:
         if (is_dir(f) and f.get("loaded") and not (inside_by_chain(f) or inside_by_path(f))
@@ -566,12 +573,8 @@ def _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implici
         dst = unique_path(desired, lambda p, own=own: nrm(p) != own and taken(p), is_dir=is_dir(f))
         if dst == src:
             continue
-        if is_dir(f):
-            for ip, ipn in in_place_n:
-                if _under(ipn, own):
-                    raise ValueError(
-                        f"План невозможен: «{ip}» должен остаться на месте, но папка "
-                        f"«{src}» переименовывается. Переложите элемент или верните имя папки.")
+        if is_dir(f) and any(_under(ipn, own) for ipn in in_place_n):
+            continue  # внутри элемент, который должен остаться на месте: имя папки не меняем
         reserved.add(nrm(dst))
         planned.append(Op("rename", src, dst, f["id"]))
     planned.sort(key=lambda o: (-nrm(o.src).count("\\"), o.file_id))

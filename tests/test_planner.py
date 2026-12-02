@@ -799,12 +799,34 @@ def test_rename_expanded_dir_with_staying_subdir_renamed_and_rmdir_follows_new_p
     ]
 
 
-def test_rename_dir_with_in_place_descendant_is_refused():
+def test_rename_dir_with_in_place_descendant_dropped_rest_planned():
     root = DEST
     d = mk_dir(1, "G", loaded=True, new_name="H", root=root, path=DEST + "\\G")
     f = mk_file(2, "G\\f.txt", parent_id=1, group_id=1, root=root, path=DEST + "\\G\\f.txt")
-    with pytest.raises(ValueError, match="План"):
-        build_plan(mk_snap(files=[d, f], groups=[mk_group(1, "G")]), nothing)
+    other = mk_file(3, "x\\o.txt", group_id=1, new_name="p.txt")
+    plan = build_plan(mk_snap(files=[d, f, other], groups=[mk_group(1, "G")]), nothing)
+    assert plan.ops == [Op("move", SRC + "\\x\\o.txt", DEST + "\\G\\p.txt", 3),
+                        Op("rmdir", None, SRC + "\\x")]
+    assert plan.summary["renames"] == 0
+
+
+def test_rename_in_place_conflict_back_to_own_name_is_no_op():
+    # «a (2).pdf» переименован в «a.pdf», а «a.pdf» занят: unique_path вернул бы свой же путь
+    f = mk_file(1, "a (2).pdf", group_id=1, path=DEST + "\\G\\a (2).pdf", new_name="a.pdf")
+    on_disk = {ntpath.normcase(DEST + "\\G\\a.pdf"), ntpath.normcase(DEST + "\\G\\a (2).pdf")}
+    plan = build_plan(mk_snap(files=[f], groups=[mk_group(1, "G")]),
+                      lambda p: ntpath.normcase(p) in on_disk)
+    assert plan.ops == []
+    assert plan.summary["moves"] == 0
+
+
+def test_rename_in_place_dir_conflict_back_to_own_name_is_no_op():
+    d = mk_dir(1, "p (2)", group_id=1, path=DEST + "\\G\\p (2)", new_name="p")
+    on_disk = {ntpath.normcase(DEST + "\\G\\p"), ntpath.normcase(DEST + "\\G\\p (2)")}
+    plan = build_plan(mk_snap(files=[d], groups=[mk_group(1, "G")]),
+                      lambda p: ntpath.normcase(p) in on_disk)
+    assert plan.ops == []
+    assert plan.summary["dirs"] == 0
 
 
 def test_rename_ops_change_plan_token():
