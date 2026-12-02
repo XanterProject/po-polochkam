@@ -121,15 +121,27 @@ def test_file_properties_in_browser(page):
 
 
 def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
-    cdp = page
+    cdp, shell = page, page.shell
     folder = _fid(cdp, "Папка")
     gid = page.gid
-    # меню нераспределённой папки в дереве: «Показать в дереве» есть
+    # меню папки в дереве: без «Сбросить» и «Показать в дереве», первым «Открыть путь»
     _right_click(cdp, *_row(cdp, "Папка"))
     _menu(cdp)
     assert cdp.eval(ITEMS_JS) == [
-        "Показать в дереве1", "Свойства2", "Сбросить в нераспределённое3", "Удалить (в !УДАЛЕНИЕ!)4", "Переименовать5",
-        "Копировать путь6"]
+        "Открыть путь1", "Свойства2", "Переименовать3", "Копировать путь4", "Удалить5"]
+    assert cdp.eval("[...document.querySelectorAll('.ctx-menu .ctx-item')].map((b) => b.classList.contains('danger'))") == [
+        False, False, False, False, True]
+    assert cdp.eval("document.querySelectorAll('.ctx-menu .ctx-sep').length") == 1
+    base = len(shell.calls)
+    _key(cdp, "1")  # «Открыть путь» у папки — shell.reveal
+    _w(cdp, NO_MENU)
+    for _ in range(50):
+        if len(shell.calls) > base:
+            break
+        cdp.eval("new Promise((r) => setTimeout(r, 100))")
+    assert shell.calls[base:] == [("reveal", os.path.join(page.src, "Папка"))], shell.calls
+    _right_click(cdp, *_row(cdp, "Папка"))
+    _menu(cdp)
     _key(cdp, "2")
     _modal(cdp, ".modal.props")
     assert cdp.eval("document.querySelector('.props-type').textContent") == "Папка"
@@ -139,7 +151,7 @@ def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
     assert cdp.eval("document.querySelector('.props-spinner').hidden")
     _esc_modal(cdp)
 
-    # в группе: «Показать в дереве» нет, двойной клик по карточке открывает свойства
+    # в группе (поле): двойной клик по карточке открывает свойства
     cdp.eval(f"window.__app.conn.send('files.assign', {{ file_ids: [{folder}], group_id: {gid} }})")
     _w(cdp, f"window.__app.store.file({folder}).group_id === {gid}", "папка в группе")
     _w(cdp, f"!!window.__app.canvas.boxOf({folder}, 'file')", "карточка папки в раскладке")
@@ -150,9 +162,9 @@ def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
     _right_click(cdp, *_card_pt(cdp, folder))
     _menu(cdp)
     assert cdp.eval(ITEMS_JS) == [
-        "Свойства1", "Сбросить в нераспределённое2", "Удалить (в !УДАЛЕНИЕ!)3", "Переименовать4",
-        "Преобразовать в группу5", "Копировать путь6"]
-    _key(cdp, "2")  # сбросить в нераспределённое
+        "Открыть путь1", "Свойства2", "Переименовать3", "Преобразовать в группу4", "Сбросить в нераспределённое5",
+        "Копировать путь6", "Удалить7"]
+    _key(cdp, "5")  # сбросить в нераспределённое
     _w(cdp, f"window.__app.store.file({folder}).group_id === null", "папка сброшена")
     assert not cdp.errors, cdp.errors
 

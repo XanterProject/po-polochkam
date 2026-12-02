@@ -257,6 +257,8 @@ button:hover { border-color: var(--accent); }
 .ctx-item .hk { color: var(--muted); font-size: 12px; min-width: 12px; text-align: right; }
 .ctx-item:hover:not(.disabled), .ctx-item.focus:not(.disabled) { background: color-mix(in srgb, var(--accent) 25%, transparent); }
 .ctx-item.disabled { opacity: .4; cursor: default; }
+.ctx-sep { height: 0; margin: 4px 6px; border-top: 1px solid var(--border); }
+.ctx-item.danger { border: 1px solid var(--danger); }
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 3800; display: flex; align-items: center; justify-content: center;
   background: rgba(0, 0, 0, .45); opacity: 0; transition: opacity var(--t-med) var(--ease);

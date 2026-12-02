@@ -7,37 +7,42 @@ import { convertFolder } from "./convert.js";
 const rootEl = () => document.getElementById("overlay-root") || document.body;
 
 // ---------- чистая часть ----------
-// ctx: {count — размер выделения для файла, treeVisible — папка видна в дереве,
+// ctx: {where — "tree" | "canvas", count — размер выделения, treeVisible — папка видна в дереве (для пункта на поле),
 //       canConvert — папка на поле (user-группа или пустота), одна; act(name, entity) — вызывается действием пункта}
+// «Удалить» — всегда последний: черта сверху (separatorBefore), красная рамка (danger).
 export function menuFor(kind, entity, store, ctx = {}) {
   const act = (name) => () => ctx.act && ctx.act(name, entity);
   const item = (hotkey, label, name, disabled = false) => ({ hotkey, label, id: name, action: act(name), disabled });
+  const where = ctx.where || "canvas";
+  const multi = (ctx.count || 1) > 1;
+  const numbered = (rows) => rows.map(([label, name, off, extra], i) => ({
+    hotkey: i + 1, label, id: name, action: act(name), disabled: !!off, ...extra }));
+  const del = (label) => [label, "trash", false, { danger: true, separatorBefore: true }];
   if (kind === "dir") {
-    // «Показать в дереве» — только у нераспределённой папки, видимой в дереве (не в группе и не в пустоте)
-    const multi = (ctx.count || 1) > 1;
     const rows = [];
-    if (ctx.treeVisible) rows.push(["Показать в дереве", "showInTree", multi]);
+    if (where === "canvas" && ctx.treeVisible) rows.push(["Показать в дереве", "showInTree", multi]);
     rows.push(
+      ["Открыть путь", "reveal", multi],
       ["Свойства", "properties", multi],
-      ["Сбросить в нераспределённое", "unassign", false],
-      ["Удалить (в !УДАЛЕНИЕ!)", "trash", false],
       ["Переименовать", "renameItem", multi],
     );
-    if (ctx.canConvert && !multi) rows.push(["Преобразовать в группу", "convert", false]);
-    rows.push(["Копировать путь", "copyPath", false]);
-    return rows.map(([label, name, off], i) => item(i + 1, label, name, off));
+    if (where === "canvas") {
+      if (ctx.canConvert && !multi) rows.push(["Преобразовать в группу", "convert", false]);
+      rows.push(["Сбросить в нераспределённое", "unassign", false]);
+    }
+    rows.push(["Копировать путь", "copyPath", false], del("Удалить"));
+    return numbered(rows);
   }
   if (kind === "file") {
-    const multi = (ctx.count || 1) > 1;
-    return [
-      item(1, "Открыть файл", "openFile", multi),
-      item(2, "Открыть путь", "reveal", multi),
-      item(3, "Свойства", "properties", multi),
-      item(4, "Сбросить в нераспределённое", "unassign"),
-      item(5, "Удалить", "trash"),
-      item(6, "Переименовать", "renameItem", multi),
-      item(7, "Копировать путь", "copyPath"),
+    const rows = [
+      ["Открыть файл", "openFile", multi],
+      ["Открыть путь", "reveal", multi],
+      ["Свойства", "properties", multi],
+      ["Переименовать", "renameItem", multi],
     ];
+    if (where === "canvas") rows.push(["Сбросить в нераспределённое", "unassign", false]);
+    rows.push(["Копировать путь", "copyPath", false], del("Удалить"));
+    return numbered(rows);
   }
   if (kind === "group") {
     const locked = entity.kind === "trash";
@@ -51,7 +56,10 @@ export function menuFor(kind, entity, store, ctx = {}) {
     ];
   }
   if (kind === "link") {
-    return [item(1, "Перейти к оригиналу", "gotoTarget"), item(2, "Удалить ярлык", "deleteLink")];
+    return [
+      item(1, "Перейти к оригиналу", "gotoTarget"),
+      { ...item(2, "Удалить ярлык", "deleteLink"), danger: true, separatorBefore: true },
+    ];
   }
   return [];
 }
@@ -72,7 +80,13 @@ export function openMenu(screenPt, items) {
   const nodes = items.map((it) => {
     const b = document.createElement("button");
     b.type = "button";
-    b.className = "ctx-item" + (it.disabled ? " disabled" : "");
+    if (it.separatorBefore) {
+      const sep = document.createElement("div");
+      sep.className = "ctx-sep";
+      sep.setAttribute("role", "separator");
+      menu.appendChild(sep);
+    }
+    b.className = "ctx-item" + (it.disabled ? " disabled" : "") + (it.danger ? " danger" : "");
     b.setAttribute("role", "menuitem");
     if (it.disabled) b.setAttribute("aria-disabled", "true");
     b.tabIndex = -1;
@@ -273,7 +287,8 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
     const count = ids ? ids.length : 1;
     const items = menuFor(kind, entity, store, {
       count,
-      treeVisible: kind === "dir" && !store.isPlaced(entity.id),
+      where,
+      treeVisible: kind === "dir" && where === "canvas" && !store.isPlaced(entity.id),
       canConvert: kind === "dir" && where === "canvas" && count === 1 && onField(entity),
       act: (name, ent) => actions[name](ent, ids),
     });

@@ -187,8 +187,7 @@ def test_file_menu_sidebar_digits_and_clicks(page):
         _right_click(cdp, *_row(cdp))
         _menu(cdp)
         assert cdp.eval(ITEMS_JS) == [
-            "Открыть файл1", "Открыть путь2", "Свойства3", "Сбросить в нераспределённое4", "Удалить5", "Переименовать6",
-            "Копировать путь7"]
+            "Открыть файл1", "Открыть путь2", "Свойства3", "Переименовать4", "Копировать путь5", "Удалить6"]
         _key(cdp, digit)
         _w(cdp, NO_MENU)
     # «Свойства» теперь окно в браузере (файлы демо-данных на диске не существуют — вместо окна тост);
@@ -224,7 +223,7 @@ def test_file_menu_sidebar_digits_and_clicks(page):
     # копировать путь
     _right_click(cdp, *_row(cdp))
     _menu(cdp)
-    _key(cdp, "7")
+    _key(cdp, "5")
     _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent === 'Скопировано')", "тост «Скопировано»")
     assert not cdp.errors, cdp.errors
 
@@ -236,7 +235,7 @@ def test_trash_unassign_and_multiselect(page):
     n0 = cdp.eval("window.__app.store.unsorted().length")
     _right_click(cdp, *_row(cdp))
     _menu(cdp)
-    _key(cdp, "5")
+    _key(cdp, "6")
     _w(cdp, f"window.__app.store.file({fid}).group_id === {trash}", "файл в !УДАЛЕНИЕ!")
     _barrier(cdp)
     assert cdp.eval(f"window.__app.store.file({fid}).group_id") == trash  # эхо сервера не откатило
@@ -246,12 +245,12 @@ def test_trash_unassign_and_multiselect(page):
     _right_click(cdp, *_row(cdp, 1))  # строка входит в выделение -> выделение сохраняется
     _menu(cdp)
     assert cdp.eval("window.__app.selection.size()") == 3
-    assert cdp.eval(DISABLED_JS) == [True, True, True, False, False, True, False]
+    assert cdp.eval(DISABLED_JS) == [True, True, True, True, False, False]
     calls = len(cdp.shell.calls)
     _key(cdp, "1")  # неактивный пункт цифрой не запускается
     assert cdp.eval("document.querySelectorAll('.ctx-menu').length") == 1
     assert len(cdp.shell.calls) == calls
-    _key(cdp, "5")
+    _key(cdp, "6")
     _w(cdp, f"window.__app.store.unsorted().length === {n0 - 4}", "3 файла удалены")
     _barrier(cdp)
     assert cdp.eval("window.__app.store.unsorted().length") == n0 - 4
@@ -272,7 +271,7 @@ def test_canvas_file_unassign(page):
     _right_click(cdp, *r)
     _menu(cdp)
     assert cdp.eval("window.__app.selection.ids()") == [cid]
-    _key(cdp, "4")
+    _key(cdp, "5")
     _w(cdp, f"window.__app.store.file({cid}).group_id === null", "файл сброшен")
     assert not cdp.errors, cdp.errors
 

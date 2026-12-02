@@ -82,9 +82,9 @@ def test_rename_via_menu_shows_new_name_and_mark_and_f2(page):
     _right_click(cdp, *_card_pt(cdp, fid))
     _menu(cdp)
     items = cdp.eval(ITEMS_JS)
-    assert items == ["Открыть файл1", "Открыть путь2", "Свойства3", "Сбросить в нераспределённое4", "Удалить5",
-                     "Переименовать6", "Копировать путь7"]
-    _key(cdp, "6")
+    assert items == ["Открыть файл1", "Открыть путь2", "Свойства3", "Переименовать4", "Сбросить в нераспределённое5",
+                     "Копировать путь6", "Удалить7"]
+    _key(cdp, "4")
     _modal(cdp, ".modal-input")
     # предвыделено имя без расширения: ввод заменяет только его
     sel = "(() => { const i = document.querySelector('.modal-input'); return [i.value, i.selectionStart, i.selectionEnd]; })()"
@@ -119,9 +119,8 @@ def test_rename_via_menu_shows_new_name_and_mark_and_f2(page):
     cdp.eval("window.__app.selection.clear()")
     _right_click(cdp, *_row_pt(cdp, "Фото"))
     _menu(cdp)
-    assert cdp.eval(ITEMS_JS) == ["Показать в дереве1", "Свойства2", "Сбросить в нераспределённое3",
-                                  "Удалить (в !УДАЛЕНИЕ!)4", "Переименовать5", "Копировать путь6"]
-    _key(cdp, "5")
+    assert cdp.eval(ITEMS_JS) == ["Открыть путь1", "Свойства2", "Переименовать3", "Копировать путь4", "Удалить5"]
+    _key(cdp, "3")
     _modal(cdp, ".modal-input")
     assert cdp.eval("(() => { const i = document.querySelector('.modal-input'); return [i.selectionStart, i.selectionEnd]; })()") == [0, 4]
     _type(cdp, "Снимки")
@@ -130,7 +129,7 @@ def test_rename_via_menu_shows_new_name_and_mark_and_f2(page):
     # недопустимое имя — тост с текстом сервера, имя не меняется
     _right_click(cdp, *_row_pt(cdp, "Снимки"))
     _menu(cdp)
-    _key(cdp, "5")
+    _key(cdp, "3")
     _modal(cdp, ".modal-input")
     _type(cdp, "a:b")
     _key(cdp, "Enter")
@@ -153,9 +152,9 @@ def test_convert_folder_in_group_hides_it_from_tree(page):
     _assign(cdp, folder, gid)
     _right_click(cdp, *_card_pt(cdp, folder))
     _menu(cdp)
-    assert cdp.eval(ITEMS_JS) == ["Свойства1", "Сбросить в нераспределённое2", "Удалить (в !УДАЛЕНИЕ!)3",
-                                  "Переименовать4", "Преобразовать в группу5", "Копировать путь6"]
-    _key(cdp, "5")
+    assert cdp.eval(ITEMS_JS) == ["Открыть путь1", "Свойства2", "Переименовать3", "Преобразовать в группу4",
+                                  "Сбросить в нераспределённое5", "Копировать путь6", "Удалить7"]
+    _key(cdp, "4")
     _w(cdp, f"window.__app.store.groups().some((g) => g.name === 'Отчёты' && g.parent_id === {gid})", "подгруппа «Отчёты»")
     sub = cdp.eval(f"window.__app.store.groups().find((g) => g.name === 'Отчёты' && g.parent_id === {gid}).id")
     _w(cdp, f"window.__app.store.file({folder}).converted_group_id === {sub}", "папка помечена")

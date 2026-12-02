@@ -8,54 +8,75 @@ const store = (collapsedIds = []) => ({
 });
 const summary = (items) => items.map((i) => `${i.hotkey}:${i.label}${i.disabled ? ":off" : ""}`);
 
-test("file menu: digits and labels", () => {
-  const items = menuFor("file", { id: 1 }, store(), { count: 1 });
-  assertEq(summary(items), [
-    "1:Открыть файл", "2:Открыть путь", "3:Свойства", "4:Сбросить в нераспределённое", "5:Удалить", "6:Переименовать",
-    "7:Копировать путь",
-  ]);
-  assertEq(items[5].id, "renameItem");
+const dangerLast = (items) => {
+  assertEq(items.map((i) => !!i.danger), items.map((_, i) => i === items.length - 1));
+  assertEq(items.map((i) => !!i.separatorBefore), items.map((_, i) => i === items.length - 1));
+  assertEq(items[items.length - 1].id, "trash");
+};
+
+test("file menu, tree: no reset, delete last with separator and danger", () => {
+  const items = menuFor("file", { id: 1 }, store(), { count: 1, where: "tree" });
+  assertEq(summary(items), ["1:Открыть файл", "2:Открыть путь", "3:Свойства", "4:Переименовать", "5:Копировать путь", "6:Удалить"]);
+  assertEq(items[3].id, "renameItem");
+  dangerLast(items);
 });
 
-test("multi-file menu: only 4, 5, 7 active (rename needs one item)", () => {
-  const items = menuFor("file", { id: 1 }, store(), { count: 3 });
-  assertEq(items.map((i) => !!i.disabled), [true, true, true, false, false, true, false]);
+test("file menu, canvas: reset before copy path, delete last", () => {
+  const items = menuFor("file", { id: 1 }, store(), { count: 1, where: "canvas" });
+  assertEq(summary(items), [
+    "1:Открыть файл", "2:Открыть путь", "3:Свойства", "4:Переименовать", "5:Сбросить в нераспределённое",
+    "6:Копировать путь", "7:Удалить"]);
+  dangerLast(items);
 });
 
-test("dir menu: tree-visible folder has «Показать в дереве», digits follow the list", () => {
-  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: true });
-  assertEq(summary(items), [
-    "1:Показать в дереве", "2:Свойства", "3:Сбросить в нераспределённое", "4:Удалить (в !УДАЛЕНИЕ!)", "5:Переименовать",
-    "6:Копировать путь",
-  ]);
-  assertEq(items.map((i) => i.id), ["showInTree", "properties", "unassign", "trash", "renameItem", "copyPath"]);
+test("multi-file menu: single-item actions disabled", () => {
+  const items = menuFor("file", { id: 1 }, store(), { count: 3, where: "canvas" });
+  assertEq(items.map((i) => !!i.disabled), [true, true, true, true, false, false, false]);
 });
 
-test("dir menu: folder in a group or in the void has no «Показать в дереве»; digits renumber", () => {
-  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: false });
-  assertEq(summary(items), [
-    "1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Переименовать", "5:Копировать путь"]);
+test("dir menu, tree: reveal first, no reset, no show-in-tree, no convert", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, where: "tree", treeVisible: true, canConvert: true });
+  assertEq(summary(items), ["1:Открыть путь", "2:Свойства", "3:Переименовать", "4:Копировать путь", "5:Удалить"]);
+  assertEq(items.map((i) => i.id), ["reveal", "properties", "renameItem", "copyPath", "trash"]);
+  dangerLast(items);
 });
 
-test("dir menu: «Преобразовать в группу» only with ctx.canConvert, before «Копировать путь»", () => {
-  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, canConvert: true });
+test("dir menu, canvas: tree-visible folder has «Показать в дереве»", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, where: "canvas", treeVisible: true });
   assertEq(summary(items), [
-    "1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Переименовать",
-    "5:Преобразовать в группу", "6:Копировать путь"]);
-  assertEq(items[4].id, "convert");
+    "1:Показать в дереве", "2:Открыть путь", "3:Свойства", "4:Переименовать", "5:Сбросить в нераспределённое",
+    "6:Копировать путь", "7:Удалить"]);
+  assertEq(items.map((i) => i.id), ["showInTree", "reveal", "properties", "renameItem", "unassign", "copyPath", "trash"]);
+  dangerLast(items);
+});
+
+test("dir menu, canvas: folder in a group or void has no «Показать в дереве»", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, where: "canvas", treeVisible: false });
+  assertEq(summary(items), [
+    "1:Открыть путь", "2:Свойства", "3:Переименовать", "4:Сбросить в нераспределённое", "5:Копировать путь", "6:Удалить"]);
+});
+
+test("dir menu, canvas: «Преобразовать в группу» only with ctx.canConvert, before reset", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, where: "canvas", canConvert: true });
+  assertEq(summary(items), [
+    "1:Открыть путь", "2:Свойства", "3:Переименовать", "4:Преобразовать в группу", "5:Сбросить в нераспределённое",
+    "6:Копировать путь", "7:Удалить"]);
+  assertEq(items[3].id, "convert");
   const calls = [];
-  menuFor("dir", { id: 2 }, store(), { count: 1, canConvert: true, act: (n, e) => calls.push([n, e.id]) })[4].action();
+  menuFor("dir", { id: 2 }, store(), { count: 1, where: "canvas", canConvert: true, act: (n, e) => calls.push([n, e.id]) })[3].action();
   assertEq(calls, [["convert", 2]]);
 });
 
-test("dir menu: multi-selection disables tree and properties like the file menu", () => {
-  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 3, treeVisible: true });
-  assertEq(items.map((i) => !!i.disabled), [true, true, false, false, true, false]);
+test("dir menu, canvas: multi-selection disables single-item actions and hides convert", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 3, where: "canvas", treeVisible: true, canConvert: true });
+  assertEq(summary(items), [
+    "1:Показать в дереве:off", "2:Открыть путь:off", "3:Свойства:off", "4:Переименовать:off",
+    "5:Сбросить в нераспределённое", "6:Копировать путь", "7:Удалить"]);
   const calls = [];
-  const f = menuFor("dir", { id: 4 }, store(), { count: 1, treeVisible: true, act: (n, e) => calls.push([n, e.id]) });
+  const f = menuFor("dir", { id: 4 }, store(), { count: 1, where: "canvas", treeVisible: true, act: (n, e) => calls.push([n, e.id]) });
   f[0].action();
   f[1].action();
-  assertEq(calls, [["showInTree", 4], ["properties", 4]]);
+  assertEq(calls, [["showInTree", 4], ["reveal", 4]]);
 });
 
 test("group menu: digits and labels, collapse toggle", () => {
@@ -72,16 +93,18 @@ test("trash group menu: only item 6 active", () => {
 });
 
 test("link menu", () => {
-  assertEq(summary(menuFor("link", { id: 3, target_group_id: 1 }, store(), {})), ["1:Перейти к оригиналу", "2:Удалить ярлык"]);
+  const items = menuFor("link", { id: 3, target_group_id: 1 }, store(), {});
+  assertEq(summary(items), ["1:Перейти к оригиналу", "2:Удалить ярлык"]);
+  assertEq(items.map((i) => [!!i.danger, !!i.separatorBefore]), [[false, false], [true, true]]);
 });
 
 test("item actions call ctx.act with item id and entity", () => {
   const calls = [];
   const f = { id: 7 };
-  const items = menuFor("file", f, store(), { count: 1, act: (name, ent) => calls.push([name, ent.id]) });
+  const items = menuFor("file", f, store(), { count: 1, where: "tree", act: (name, ent) => calls.push([name, ent.id]) });
   items[0].action();
-  items[5].action();
-  items[6].action();
+  items[3].action();
+  items[4].action();
   assertEq(calls, [["openFile", 7], ["renameItem", 7], ["copyPath", 7]]);
 });
 
@@ -231,4 +254,15 @@ test("modal.pickGroup: filter, Enter picks first, click picks, Esc cancels", asy
   p = modal.pickGroup("Куда?", items);
   key("Escape");
   assertEq(await p, undefined);
+});
+
+test("openMenu: separator and danger class rendered; separator takes no number", () => {
+  openMenu({ x: 10, y: 10 }, [
+    { label: "A", hotkey: 1, action: () => {} },
+    { label: "Del", hotkey: 2, danger: true, separatorBefore: true, action: () => {} },
+  ]);
+  assertEq(document.querySelectorAll(".ctx-menu .ctx-sep").length, 1);
+  assertEq(document.querySelectorAll(".ctx-menu .ctx-item").length, 2);
+  assertEq(document.querySelectorAll(".ctx-menu .ctx-item.danger").length, 1);
+  closeMenu();
 });
