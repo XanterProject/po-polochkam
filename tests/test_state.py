@@ -179,7 +179,7 @@ def test_file_entity_shape(state, add_file):
     f = add_file("Report.PDF", rel="sub\\Report.PDF", size=7, mtime_ns=9)
     d = file_by_id(state.snapshot(), f)
     assert set(d) == {"id", "path", "source_root", "rel_path", "name", "ext", "size", "mtime_ns", "group_id",
-                    "kind", "parent_id", "loaded", "x", "y", "tags"}
+                    "kind", "parent_id", "loaded", "x", "y", "new_name", "converted_group_id", "tags"}
     assert d["size"] == 7 and d["mtime_ns"] == 9 and d["tags"] == [] and d["group_id"] is None
 
 
@@ -314,7 +314,7 @@ def test_schema_version_mismatch_backs_up_old_db(tmp_path):
         assert old_conn.execute("SELECT path FROM files").fetchone()[0] == "old"
         old_conn.close()
         assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
-        assert json.loads(c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]) == 2
+        assert json.loads(c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]) == db.SCHEMA_VERSION
     finally:
         c.close()
     # повторное открытие не создаёт новых копий

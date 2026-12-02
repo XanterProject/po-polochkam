@@ -19,7 +19,7 @@ DEFAULT_SETTINGS = {
 
 _GROUP_COLS = "id, parent_id, name, kind, x, y, color, collapsed, w, h"
 _FILE_COLS = (
-    "id, path, source_root, rel_path, name, ext, size, mtime_ns, group_id, kind, parent_id, loaded, x, y"
+    "id, path, source_root, rel_path, name, ext, size, mtime_ns, group_id, kind, parent_id, loaded, x, y, new_name, converted_group_id"
 )
 _UPDATABLE_GROUP_FIELDS = {"name", "x", "y", "color", "collapsed", "parent_id", "w", "h"}
 

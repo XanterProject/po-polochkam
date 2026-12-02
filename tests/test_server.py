@@ -1360,3 +1360,16 @@ def test_preview_sees_existing_files_on_long_paths(tmp_path, web_dir, shell, mon
     plan = hub._build(hub.state.snapshot())
     assert [o.dst for o in plan.ops if o.kind == "move"] == [os.path.join(dest, "Г", "a (2).txt")]
     assert os.path.join(dest, "Г", "a.txt") in seen  # та же проверка, что у applier (\?\-префикс)
+
+
+def test_create_app_on_newer_db_raises(tmp_path):
+    import sqlite3
+    from sorter import db
+    p = tmp_path / "state.db"
+    c = sqlite3.connect(str(p))
+    c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    c.execute("INSERT INTO settings VALUES ('schema_version', '99')")
+    c.commit()
+    c.close()
+    with pytest.raises(db.DbVersionError):
+        create_app(str(p), str(tmp_path), start_scanner=False)

@@ -1,10 +1,17 @@
 """Подключение к SQLite и схема БД."""
 import json
 import os
+import glob
 import sqlite3
 from datetime import datetime
+from typing import Callable
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+KEEP_BACKUPS = 3
+
+
+class DbVersionError(RuntimeError):
+    """База не подходит этой версии программы и не может быть обновлена."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -39,7 +46,9 @@ CREATE TABLE IF NOT EXISTS files (
     parent_id   INTEGER REFERENCES files(id) ON DELETE CASCADE,
     loaded      INTEGER NOT NULL DEFAULT 0,
     x           REAL,
-    y           REAL
+    y           REAL,
+    new_name    TEXT,
+    converted_group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_group ON files(group_id);
 CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_id);
@@ -134,16 +143,92 @@ def _backup_old(path: str) -> None:
         ) from e
 
 
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE files ADD COLUMN new_name TEXT")
+    conn.execute("ALTER TABLE files ADD COLUMN converted_group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL")
+
+
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {2: _migrate_2_to_3}
+
+
+def _make_backup(path: str, version: int) -> str:
+    """Копия базы через backup API (захватывает и WAL)."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    prefix = f"{path}.bak-v{version}-"
+    target = prefix + stamp
+    n = 2
+    while os.path.exists(target):
+        target = f"{prefix}{stamp}-{n}"
+        n += 1
+    src = sqlite3.connect(path)
+    dst = sqlite3.connect(target)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return target
+
+
+def _prune_backups(path: str, version: int) -> None:
+    baks = sorted(glob.glob(glob.escape(f"{path}.bak-v{version}-") + "*"))
+    for old in baks[:-KEEP_BACKUPS]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+
+def _migrate(path: str, version: int) -> None:
+    if version > SCHEMA_VERSION:
+        raise DbVersionError(
+            f"База {path} создана более новой версией программы (схема v{version}). Обновите программу."
+        )
+    if any(v not in MIGRATIONS for v in range(version, SCHEMA_VERSION)):
+        raise DbVersionError(
+            f"База {path} слишком старая (схема v{version}) — перенести её нельзя. "
+            "Переименуйте файл, чтобы начать с чистой базы."
+        )
+    bak = _make_backup(path, version)
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        for v in range(version, SCHEMA_VERSION):
+            conn.execute("BEGIN")
+            try:
+                MIGRATIONS[v](conn)
+                conn.execute(
+                    "UPDATE settings SET value=? WHERE key='schema_version'", (json.dumps(v + 1),)
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    except Exception as e:
+        raise DbVersionError(f"Не удалось обновить базу {path}: {e}. Копия: {bak}") from e
+    finally:
+        conn.close()
+    _prune_backups(path, version)
+
+
 def connect(path: str) -> sqlite3.Connection:
     """Открывает БД (создаёт файл и схему при необходимости).
 
-    БД другой версии схемы не мигрируется: файл переименовывается в
-    `<имя>.old-ГГГГММДД-ЧЧММСС`, создаётся новый.
+    Известные старые версии схемы мигрируются на месте (с копией
+    `<имя>.bak-v<N>-ГГГГММДД-ЧЧММСС`, хранится три последних). Более новая или
+    неизвестная версия — DbVersionError. Файл, который не БД или без
+    schema_version, переименовывается в `<имя>.old-ГГГГММДД-ЧЧММСС`.
     Соединение разрешено использовать из разных потоков
     (check_same_thread=False); синхронизация — забота вызывающего кода.
     """
-    if os.path.exists(path) and os.path.getsize(path) > 0 and _stored_version(path) != SCHEMA_VERSION:
-        _backup_old(path)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        ver = _stored_version(path)
+        if ver is None or not isinstance(ver, int):
+            _backup_old(path)
+        elif ver != SCHEMA_VERSION:
+            _migrate(path, ver)
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
