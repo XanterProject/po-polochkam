@@ -223,7 +223,8 @@ class Hub:
             error = f"Ошибка применения: {e}"
         finally:
             self.applying = False
-        msg = {"type": "apply_result", "done": 0, "failed": [], "removed_dirs": [], "moved": 0, "moved_dirs": 0, "links": 0}
+        msg = {"type": "apply_result", "done": 0, "failed": [], "removed_dirs": [], "moved": 0, "moved_dirs": 0, "links": 0,
+               "renamed": 0}
         if result is None and holder.get("run_id") is not None:
             try:  # что успело записаться в журнал
                 result = applier._result(self.conn, holder["run_id"])
@@ -231,7 +232,8 @@ class Hub:
                 log.exception("Не удалось прочитать журнал")
         if result is not None:
             msg.update(done=result.done, failed=result.failed, removed_dirs=result.removed_dirs,
-                       moved=result.moved, moved_dirs=result.moved_dirs, links=result.links)
+                       moved=result.moved, moved_dirs=result.moved_dirs, links=result.links,
+                       renamed=result.renamed)
         if error:
             msg["error"] = error
         await self.broadcast(msg)

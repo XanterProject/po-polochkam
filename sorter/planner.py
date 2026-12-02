@@ -15,7 +15,7 @@ UNSORTED_DIR = "Не распределённое"
 
 @dataclass
 class Op:
-    kind: Literal["move", "move_dir", "shortcut", "rmdir"]
+    kind: Literal["move", "move_dir", "rename", "shortcut", "rmdir"]
     src: str | None
     dst: str
     file_id: int | None = None
@@ -222,6 +222,40 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
 
     skipped_dirs = sum(1 for f in items if container(f) and holds_dest(f))
 
+    def disp(f: dict) -> str:
+        """Отображаемое имя: новое (ещё не применённое переименование) или исходное."""
+        return f.get("new_name") or f["name"]
+
+    def disp_rel(f: dict) -> str:
+        """rel_path, у которого последний компонент и компоненты видимых предков-папок
+        (цепочка parent_id в том же корне) заменены их отображаемыми именами."""
+        rel = f["rel_path"]
+        parts = [p for p in rel.split("\\") if p]
+        if not parts:
+            return rel
+        changed = False
+        if f.get("new_name"):
+            parts[-1] = f["new_name"]
+            changed = True
+        root = nrm(f["source_root"]) if f.get("source_root") else None
+        cur, seen = by_id.get(f.get("parent_id")), set()
+        while cur is not None and cur["id"] not in seen:
+            seen.add(cur["id"])
+            if root is None or not cur.get("source_root") or nrm(cur["source_root"]) != root:
+                break
+            if cur.get("new_name"):
+                cparts = [p for p in cur["rel_path"].split("\\") if p]
+                k = len(cparts)
+                if 0 < k < len(parts) and nrm(cparts[-1]) == nrm(parts[k - 1]):
+                    parts[k - 1] = cur["new_name"]
+                    changed = True
+            cur = by_id.get(cur.get("parent_id"))
+        return ntpath.join(*parts) if changed else rel
+
+    def renamed_on_disk(f: dict) -> bool:
+        """Новое имя задано и ещё не совпадает с именем на диске (с учётом регистра)."""
+        return bool(f.get("new_name")) and ntpath.basename(f["path"]) != f["new_name"]
+
     # «внутри разложенной папки»: предок по цепочке parent_id или по префиксу пути разложен
     placed_dir_paths = {nrm(f["path"]) for f in items if container(f)}
     void_dir_paths = {nrm(f["path"]) for f in items if is_dir(f) and void(f)}
@@ -289,11 +323,11 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
                 continue  # едет вместе с разложенной папкой-предком (или остаётся с ней)
             if is_dir(f) and f.get("loaded"):
                 continue  # раскрытая папка сама не переносится: её содержимое — по своим правилам
-            wanted.append((f, ntpath.join(dest, UNSORTED_DIR, f["rel_path"]), "unsorted"))
+            wanted.append((f, ntpath.join(dest, UNSORTED_DIR, disp_rel(f)), "unsorted"))
         elif g["kind"] == "trash":
-            wanted.append((f, ntpath.join(dest, TRASH_DIR, f["rel_path"]), "trash"))
+            wanted.append((f, ntpath.join(dest, TRASH_DIR, disp_rel(f)), "trash"))
         else:
-            wanted.append((f, ntpath.join(group_dir(g["id"]), f["name"]), "group"))
+            wanted.append((f, ntpath.join(group_dir(g["id"]), disp(f)), "group"))
 
     reserved: set[str] = set()
     kept_dirs: set[str] = set()  # папки, стоящие на месте, и их предки: не rmdir
@@ -301,7 +335,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     in_place: list[str] = []  # элементы, которые остаются на своём месте
     for f, desired, kind in wanted:
         cur_n, want_n = nrm(f["path"]), nrm(desired)
-        if cur_n == want_n or (ndir(cur_n) == ndir(want_n) and _in_place(f["path"], desired, is_dir(f))):
+        same = cur_n == want_n or (ndir(cur_n) == ndir(want_n) and _in_place(f["path"], desired, is_dir(f)))
+        if same and not renamed_on_disk(f):
             reserved.add(nrm(f["path"]))
             in_place.append(f["path"])
             if is_dir(f):
@@ -334,15 +369,20 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     moves: list[Op] = []
     kind_of: dict[int, str] = {}
     pending_files.sort(key=lambda w: (-depth(w[0]["path"]), w[0]["id"]))
+    def not_self(taken, f: dict):
+        """Свой текущий путь не занят: переименование в том же каталоге (в т.ч. смена регистра)."""
+        own = nrm(f["path"])
+        return lambda p: nrm(p) != own and taken(p)
+
     for f, desired, kind in pending_files:
-        dst = unique_path(desired, taken_file)
+        dst = unique_path(desired, not_self(taken_file, f))
         reserved.add(nrm(dst))
         moves.append(Op("move", f["path"], dst, f["id"]))
         kind_of[f["id"]] = kind
     # глубже по назначению — раньше: мелкая папка не займёт путь-предок глубокой
     pending_dirs.sort(key=lambda w: (-depth(w[1]), -depth(w[0]["path"]), w[0]["id"]))
     for f, desired, kind in pending_dirs:
-        dst = unique_path(desired, taken_dir, is_dir=True)
+        dst = unique_path(desired, not_self(taken_dir, f), is_dir=True)
         reserved.add(nrm(dst))
         ancestors_into(nrm(dst), implicit)
         moves.append(Op("move_dir", f["path"], dst, f["id"]))
@@ -354,21 +394,6 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     n_files =sum(1 for o in moves if o.kind == "move")
     to_trash = sum(1 for k in kind_of.values() if k == "trash")
     to_unsorted = sum(1 for k in kind_of.values() if k == "unsorted")
-
-    shortcuts: list[Op] = []
-    for ln in sorted(snap["links"], key=lambda x: x["id"]):
-        tgt = groups.get(ln["target_group_id"])
-        cont = groups.get(ln["container_group_id"])
-        if tgt is None or cont is None or tgt["kind"] == "trash" or cont["kind"] == "trash":
-            continue
-        desired = ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk")
-        target = to_unc(group_dir(tgt["id"]))
-        if _link_exists(desired, target, exists, read_link):
-            reserved.add(nrm(desired))
-            continue  # такой ярлык уже лежит в папке: повторное применение не плодит копии
-        dst = unique_path(desired, taken_file)
-        reserved.add(nrm(dst))
-        shortcuts.append(Op("shortcut", target, dst))
 
     # rmdir: исходные папки уходящих элементов и их предки до корня источника (не включая).
     # Папка «занята», если она сама или её потомок — каталог назначения какого-то
@@ -414,13 +439,140 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
             under_memo[s] = res
         return res
 
-    rmdirs = [Op("rmdir", None, d) for nd, (d, _) in
-              sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0]))
-              if nd not in busy and not under_moved_dir(nd)]
+    rmdir_paths = [d for nd, (d, _) in sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0]))
+                   if nd not in busy and not under_moved_dir(nd)]
+
+    renames = _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implicit, exists,
+                            is_dir, holds_dest, inside_by_chain, inside_by_path, nrm, ndir)
+
+    shortcuts: list[Op] = []
+    for ln in sorted(snap["links"], key=lambda x: x["id"]):
+        tgt = groups.get(ln["target_group_id"])
+        cont = groups.get(ln["container_group_id"])
+        if tgt is None or cont is None or tgt["kind"] == "trash" or cont["kind"] == "trash":
+            continue
+        desired = ntpath.join(group_dir(cont["id"]), tgt["name"] + ".lnk")
+        target = to_unc(group_dir(tgt["id"]))
+        if _link_exists(desired, target, exists, read_link):
+            reserved.add(nrm(desired))
+            continue  # такой ярлык уже лежит в папке: повторное применение не плодит копии
+        dst = unique_path(desired, taken_file)
+        reserved.add(nrm(dst))
+        shortcuts.append(Op("shortcut", target, dst))
+
+    # переименования идут раньше rmdir: путь папки под переименованной — уже новый.
+    # Сама переименованная папка не опустеет (иначе её не переименовывали бы) — без rmdir.
+    renamed_srcs = {nrm(r.src) for r in renames}
+    rmdirs = [Op("rmdir", None, _after_renames(d, renames, nrm)) for d in rmdir_paths
+              if nrm(d) not in renamed_srcs]
 
     return Plan(
-        ops=moves + shortcuts + rmdirs,
+        ops=moves + renames + shortcuts + rmdirs,
         summary={"moves": n_files, "dirs": len(moves) - n_files, "to_trash": to_trash,
                  "to_unsorted": to_unsorted, "links": len(shortcuts), "rmdirs": len(rmdirs),
-                 "skipped_dirs": skipped_dirs},
+                 "renames": len(renames), "skipped_dirs": skipped_dirs},
     )
+
+
+def _under(child_n: str, parent_n: str) -> bool:
+    """child строго внутри parent (оба нормализованы)."""
+    return child_n.startswith(parent_n.rstrip("\\") + "\\")
+
+
+def _after_renames(path: str, renames: list[Op], nrm) -> str:
+    """Путь после выполнения переименований (в их порядке: глубже — раньше)."""
+    for r in renames:
+        rs, pn = nrm(r.src), nrm(path)
+        if pn == rs:
+            path = r.dst
+        elif _under(pn, rs):
+            path = r.dst + path[len(r.src.rstrip("\\")):]
+    return path
+
+
+def _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implicit, exists,
+                  is_dir, holds_dest, inside_by_chain, inside_by_path, nrm, ndir) -> list[Op]:
+    """Операции `rename` для переименованных элементов, которые сами не переезжают:
+    потомки переносимых целиком папок и раскрытые нераспределённые папки (по содержимому).
+
+    src — путь, где элемент окажется после всех переносов (префикс переносимой папки-предка
+    заменён её dst); dst — тот же каталог с новым именем, конфликт — « (N)». Порядок —
+    глубже по src раньше: путь потомка считается до переименования предка."""
+    wanted_ids = {f["id"] for f, _, _ in wanted}
+    cands = [f for f in items if f.get("new_name") and f["id"] not in wanted_ids
+             and not (is_dir(f) and holds_dest(f))]
+    if not cands:
+        return []
+
+    dir_moves = {nrm(o.src): o.dst for o in moves if o.kind == "move_dir"}
+    move_dst = {nrm(o.src): o.dst for o in moves}
+
+    def future(p: str) -> str:
+        """Путь после всех переносов: ближайшая переносимая папка-предок заменяет префикс."""
+        if not dir_moves:
+            return p
+        t = p
+        while True:
+            parent = ndir(t)
+            if parent == t:
+                return p
+            t = parent
+            d = dir_moves.get(nrm(t))
+            if d is not None:
+                return d + p[len(t.rstrip("\\")):]
+
+    rmdir_set = {nrm(d) for d in rmdir_paths}
+
+    def emptied(f: dict) -> bool:
+        """Раскрытая папка опустеет и будет удалена rmdir: каждый известный потомок уезжает
+        наружу (сам или с переносимой папкой между ним и f) или сам — папка под rmdir."""
+        fn = nrm(f["path"])
+        if fn not in rmdir_set:
+            return False
+        for e in items:
+            en = nrm(e["path"])
+            if not _under(en, fn) or (is_dir(e) and en in rmdir_set):
+                continue
+            t = en
+            while t != fn and _under(t, fn):
+                d = move_dst.get(t)
+                if d is not None and not (nrm(d) == fn or _under(nrm(d), fn)):
+                    break  # уезжает наружу
+                t = ndir(t)
+            else:
+                return False  # остаётся
+        return True
+
+    taken_future: set[str] | None = None
+
+    def taken(p: str) -> bool:
+        nonlocal taken_future
+        n = nrm(p)
+        if n in reserved or n in implicit or exists(p):
+            return True
+        if taken_future is None:  # будущие пути известных элементов, едущих внутри папок
+            taken_future = {nrm(future(e["path"])) for e in items if e["id"] not in wanted_ids}
+        return n in taken_future
+
+    in_place_n = [(p, nrm(p)) for p in in_place]
+    planned: list[Op] = []
+    for f in cands:
+        if (is_dir(f) and f.get("loaded") and not (inside_by_chain(f) or inside_by_path(f))
+                and emptied(f)):
+            continue
+        src = future(f["path"])
+        own = nrm(src)
+        desired = ntpath.join(ndir(src), f["new_name"])
+        dst = unique_path(desired, lambda p, own=own: nrm(p) != own and taken(p), is_dir=is_dir(f))
+        if dst == src:
+            continue
+        if is_dir(f):
+            for ip, ipn in in_place_n:
+                if _under(ipn, own):
+                    raise ValueError(
+                        f"План невозможен: «{ip}» должен остаться на месте, но папка "
+                        f"«{src}» переименовывается. Переложите элемент или верните имя папки.")
+        reserved.add(nrm(dst))
+        planned.append(Op("rename", src, dst, f["id"]))
+    planned.sort(key=lambda o: (-nrm(o.src).count("\\"), o.file_id))
+    return planned

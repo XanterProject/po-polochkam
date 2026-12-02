@@ -60,6 +60,7 @@ test("reportText: раздельные счётчики", () => {
   assertEq(reportText({ moved: 12500, moved_dirs: 4, links: 2, removed_dirs: ["a", "b", "c"] }).replace(/\s/g, " "),
     "Перемещено файлов: 12 500, папок: 4, ярлыков: 2, удалено папок: 3");
   assertEq(reportText({ moved: 1, links: 0 }), "Перемещено файлов: 1, папок: 0, ярлыков: 0, удалено папок: 0");
+  assertEq(reportText({ moved: 1, links: 0, renamed: 2 }), "Перемещено файлов: 1, папок: 0, ярлыков: 0, удалено папок: 0, переименовано: 2");
 });
 
 test("apply: run уходит с токеном предпросмотра", async () => {

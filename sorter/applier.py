@@ -73,6 +73,7 @@ class ApplyResult:
     moved: int = 0
     moved_dirs: int = 0
     links: int = 0
+    renamed: int = 0
 
 
 def start_run(conn, plan: Plan) -> int:
@@ -150,24 +151,33 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                 conn.execute("UPDATE apply_ops SET status=?, error=?, dst=? "
                              "WHERE run_id=? AND seq=?", (status, error, dst, run_id, seq))
                 if files_update:
-                    conn.execute("UPDATE files SET path=?, name=? WHERE id=?", files_update)
+                    path, fid = files_update
+                    _set_path_and_name(conn, fid, path)
                 conn.commit()
 
             moved = False  # после успешного fs.move статус failed больше не пишем
             note = None
             outcome = "OK"
             try:
-                if kind in ("move", "move_dir"):
-                    is_dir = kind == "move_dir"
+                if kind in ("move", "move_dir", "rename"):
+                    is_dir = kind == "move_dir" or (kind == "rename" and _is_dir_row(conn, op["file_id"]))
                     if was_started and not fs.exists(src) and fs.exists(dst):
                         moved = True  # переименование успело, журнал — нет
-                    elif not fs.exists(src):
-                        raise FileNotFoundError("файл исчез")
                     else:
-                        if fs.exists(dst):
+                        if not fs.exists(src) and kind == "rename":
+                            # папка-предок уехала не туда, куда планировалось (unique_path при
+                            # выполнении): путь элемента в базе уже переписан — берём его
+                            cur = _current_path(conn, op["file_id"])
+                            if cur and cur != src and fs.exists(cur):
+                                src = cur
+                                dst = ntpath.join(ntpath.dirname(cur), ntpath.basename(dst))
+                        if not fs.exists(src):
+                            raise FileNotFoundError("файл исчез")
+                        same = ntpath.normcase(src) == ntpath.normcase(dst)  # смена регистра
+                        if not same and fs.exists(dst):
                             dst = unique_path(dst, fs.exists, is_dir=is_dir)
-                        conn.execute("UPDATE apply_ops SET status='started', dst=? "
-                                     "WHERE run_id=? AND seq=?", (dst, run_id, seq))
+                        conn.execute("UPDATE apply_ops SET status='started', src=?, dst=? "
+                                     "WHERE run_id=? AND seq=?", (src, dst, run_id, seq))
                         conn.commit()
                         fs.move(src, dst)
                         moved = True
@@ -176,9 +186,12 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                         _delete_stale(conn, "path=? AND id IS NOT ?", (dst, op["file_id"]))
                         if is_dir:
                             _rewrite_descendants(conn, src, dst)
-                        _detach_if_moved_out(conn, op["file_id"], dst)
+                        if kind == "rename":
+                            _rename_rel_path(conn, op["file_id"], dst, is_dir)
+                        else:
+                            _detach_if_moved_out(conn, op["file_id"], dst)
                         _rebase_if_unsorted(conn, op["file_id"], dst, is_dir, unsorted_root)
-                        finish("done", files_update=(dst, ntpath.basename(dst), op["file_id"]))
+                        finish("done", files_update=(dst, op["file_id"]))
                     except Exception as e:  # noqa: BLE001
                         conn.rollback()
                         note = f"перемещён, БД не обновлена: {e}"
@@ -224,6 +237,43 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
         if log_file:
             log_file.close()
     return _result(conn, run_id)
+
+
+def _is_dir_row(conn, file_id) -> bool:
+    r = conn.execute("SELECT kind FROM files WHERE id=?", (file_id,)).fetchone()
+    return r is not None and r[0] == "dir"
+
+
+def _current_path(conn, file_id) -> str | None:
+    r = conn.execute("SELECT path FROM files WHERE id=?", (file_id,)).fetchone()
+    return r[0] if r else None
+
+
+def _set_path_and_name(conn, file_id, path: str) -> None:
+    """После успешной операции: новый путь и имя, ext — как считает сканер, отложенное
+    переименование выполнено (new_name сбрасывается). Без commit."""
+    name = ntpath.basename(path)
+    conn.execute("UPDATE files SET path=?, name=?, new_name=NULL,"
+                 " ext=CASE WHEN kind='dir' THEN '' ELSE ? END WHERE id=?",
+                 (path, name, ntpath.splitext(name)[1].lstrip(".").lower(), file_id))
+
+
+def _rename_rel_path(conn, file_id, dst: str, is_dir: bool) -> None:
+    """Переименование в том же каталоге: последний компонент rel_path (и префикс rel_path
+    потомков папки, уже переписанных по path) — новое имя. Без commit."""
+    r = conn.execute("SELECT rel_path FROM files WHERE id=?", (file_id,)).fetchone()
+    if r is None or not r[0]:
+        return
+    old_rel = r[0].rstrip("\\")
+    head = ntpath.dirname(old_rel)
+    new_rel = ntpath.join(head, ntpath.basename(dst)) if head else ntpath.basename(dst)
+    conn.execute("UPDATE files SET rel_path=? WHERE id=?", (new_rel, file_id))
+    if is_dir:
+        op_, np_ = old_rel + "\\", new_rel + "\\"
+        prefix = dst.rstrip("\\") + "\\"
+        conn.execute("UPDATE files SET rel_path = ? || substr(rel_path, ?)"
+                     " WHERE substr(path, 1, ?) = ? AND substr(rel_path, 1, ?) = ? AND id<>?",
+                     (np_, len(op_) + 1, len(prefix), prefix, len(op_), op_, file_id))
 
 
 def _delete_stale(conn, cond: str, params: tuple) -> None:
@@ -310,4 +360,5 @@ def _result(conn, run_id: int) -> ApplyResult:
         moved=sum(1 for r in rows if r["kind"] == "move" and r["status"] == "done"),
         moved_dirs=sum(1 for r in rows if r["kind"] == "move_dir" and r["status"] == "done"),
         links=sum(1 for r in rows if r["kind"] == "shortcut" and r["status"] == "done"),
+        renamed=sum(1 for r in rows if r["kind"] == "rename" and r["status"] == "done"),
     )

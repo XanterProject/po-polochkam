@@ -633,3 +633,183 @@ def test_move_into_group_keeps_source_root(conn, tmp_path):
     applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
     r = conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
     assert (r["source_root"], r["rel_path"]) == (src, r"x\f.txt")
+
+
+# --- переименование ---
+
+def _db_full(conn, fid):
+    return conn.execute("SELECT path, name, ext, new_name, rel_path FROM files WHERE id=?",
+                        (fid,)).fetchone()
+
+
+def test_apply_rename_updates_db(conn, tmp_path):
+    src = tmp_path / "src"
+    p = mk(str(src / "sub" / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    conn.execute("UPDATE files SET ext='txt', new_name='Б.PDF' WHERE id=?", (fid,))
+    conn.commit()
+    target = str(src / "sub" / "Б.PDF")
+    run_id = applier.start_run(conn, Plan(ops=[Op("rename", p, target, fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.done == 1 and res.renamed == 1
+    assert not os.path.exists(p) and os.path.exists(target)
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["ext"], r["new_name"]) == (target, "Б.PDF", "pdf", None)
+    assert r["rel_path"] == "sub\\Б.PDF"
+    assert ops_status(conn, run_id) == ["done"]
+
+
+def test_apply_rename_dir_rewrites_descendants(conn, tmp_path):
+    src = tmp_path / "src"
+    d = str(src / "a")
+    mk(d + "\\sub\\b.txt")
+    did = add_db_dir(conn, d, str(src))
+    conn.execute("UPDATE files SET new_name='z.v2' WHERE id=?", (did,))
+    sid = add_db_child(conn, d + "\\sub", str(src), did, "dir")
+    bid = add_db_child(conn, d + "\\sub\\b.txt", str(src), sid)
+    target = str(src / "z.v2")
+    run_id = applier.start_run(conn, Plan(ops=[Op("rename", d, target, did)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == [] and res.done == 1
+    assert os.path.exists(target + "\\sub\\b.txt") and not os.path.exists(d)
+    r = _db_full(conn, did)
+    assert (r["path"], r["name"], r["ext"], r["new_name"]) == (target, "z.v2", "", None)
+    assert row(conn, sid)["path"] == target + "\\sub"
+    assert row(conn, bid)["path"] == target + "\\sub\\b.txt"
+    assert _db_full(conn, bid)["rel_path"] == "z.v2\\sub\\b.txt"
+
+
+def test_apply_rename_conflict_at_runtime_gets_suffix(conn, tmp_path):
+    src = tmp_path / "src"
+    p = mk(str(src / "a.txt"))
+    mk(str(src / "b.txt"))  # появился после предпросмотра
+    fid = add_db_file(conn, p, str(src))
+    run_id = applier.start_run(conn, Plan(ops=[Op("rename", p, str(src / "b.txt"), fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    assert tuple(row(conn, fid)) == (str(src / "b (2).txt"), "b (2).txt")
+
+
+def test_apply_rename_case_only(conn, tmp_path):
+    src = tmp_path / "src"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    target = str(src / "A.txt")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", p, target, fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.listdir(src) == ["A.txt"]
+    assert tuple(row(conn, fid)) == (target, "A.txt")
+
+
+def test_resume_started_rename(conn, tmp_path):
+    src = tmp_path / "src"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    conn.execute("UPDATE files SET new_name='b.txt' WHERE id=?", (fid,))
+    target = str(src / "b.txt")
+    run_id = applier.start_run(conn, Plan(ops=[Op("rename", p, target, fid)]))
+    conn.execute("UPDATE apply_ops SET status='started' WHERE run_id=?", (run_id,))
+    conn.commit()
+    os.rename(p, target)  # успело на диске, журнал — нет
+    fs = SpyFs()
+    res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert fs.moves == [] and res.failed == [] and res.done == 1
+    assert ops_status(conn, run_id) == ["done"]
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["new_name"]) == (target, "b.txt", None)
+
+
+def test_rename_after_parent_dst_changed_at_runtime(conn, tmp_path):
+    """Папка уехала не туда, куда планировалось (цель заняли после предпросмотра):
+    src переименования устарел — берётся текущий путь элемента из базы."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt")
+    did = add_db_dir(conn, d, str(src))
+    fid = add_db_child(conn, d + "\\f.txt", str(src), did)
+    conn.execute("UPDATE files SET new_name='g.txt' WHERE id=?", (fid,))
+    conn.commit()
+    planned = str(dst / "G" / "a")
+    plan = Plan(ops=[Op("move_dir", d, planned, did),
+                     Op("rename", planned + "\\f.txt", planned + "\\g.txt", fid)])
+    run_id = applier.start_run(conn, plan)
+    os.makedirs(planned)  # цель заняли
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    real = str(dst / "G" / "a (2)")
+    assert res.failed == [] and res.done == 2
+    assert os.path.exists(real + "\\g.txt")
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["new_name"]) == (real + "\\g.txt", "g.txt", None)
+    ops = conn.execute("SELECT src, dst FROM apply_ops WHERE run_id=? AND seq=1", (run_id,)).fetchone()
+    assert (ops["src"], ops["dst"]) == (real + "\\f.txt", real + "\\g.txt")
+
+
+def test_move_clears_new_name_and_recomputes_ext(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    p = mk(str(src / "a.txt"))
+    fid = add_db_file(conn, p, str(src))
+    conn.execute("UPDATE files SET ext='txt', new_name='b.Md' WHERE id=?", (fid,))
+    conn.commit()
+    target = str(dst / "G" / "b.Md")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move", p, target, fid)]))
+    applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["ext"], r["new_name"]) == (target, "b.Md", "md", None)
+
+
+def test_move_dir_keeps_empty_ext_and_clears_new_name(conn, tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt")
+    did = add_db_dir(conn, d, str(src))
+    conn.execute("UPDATE files SET new_name='x.y' WHERE id=?", (did,))
+    conn.commit()
+    target = str(dst / "x.y")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, target, did)]))
+    applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    r = _db_full(conn, did)
+    assert (r["path"], r["name"], r["ext"], r["new_name"]) == (target, "x.y", "", None)
+
+
+def test_rename_end_to_end_with_real_plan(conn, state, tmp_path):
+    """Настоящий build_plan: папка разложена и переименована, её потомок и раскрытая
+    нераспределённая папка переименованы; повторный план пуст."""
+    from sorter.planner import build_plan
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    x = str(src / "X")
+    mk(x + "\\sub\\c.txt")
+    u = str(src / "U")
+    mk(u + "\\f.txt")
+    os.makedirs(u + "\\keep")
+    xid = add_db_dir(conn, x, str(src))
+    sid = add_db_child(conn, x + "\\sub", str(src), xid, "dir")
+    cid = add_db_child(conn, x + "\\sub\\c.txt", str(src), sid)
+    uid = add_db_dir(conn, u, str(src))
+    fid = add_db_child(conn, u + "\\f.txt", str(src), uid)
+    # раскрытая папка без известных детей остаётся на месте: U не опустеет и переименуется
+    kid = add_db_dir(conn, u + "\\keep", str(src), parent_id=uid)
+    state.set_settings(destination=str(dest))
+    ga = state.create_group("A")["id"]
+    state.assign_files([xid], ga)
+    state.rename_item(xid, "Y")
+    state.rename_item(sid, "S")
+    state.rename_item(cid, "d.txt")
+    state.rename_item(uid, "V")
+    state.rename_item(fid, "g.txt")
+    plan = build_plan(state.snapshot(), os.path.exists)
+    assert [(o.kind, o.file_id) for o in plan.ops] == [
+        ("move", fid), ("move_dir", xid), ("rename", cid), ("rename", sid), ("rename", uid)]
+    run_id = applier.start_run(conn, plan)
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert res.failed == []
+    assert os.path.exists(str(dest / "A" / "Y" / "S" / "d.txt"))
+    assert os.path.exists(str(dest / "Не распределённое" / "V" / "g.txt"))
+    assert os.path.isdir(str(src / "V" / "keep")) and not os.path.exists(u)
+    assert row(conn, cid)["path"] == str(dest / "A" / "Y" / "S" / "d.txt")
+    assert row(conn, uid)["path"] == str(src / "V")
+    assert row(conn, kid)["path"] == str(src / "V" / "keep")
+    names = conn.execute("SELECT COUNT(*) FROM files WHERE new_name IS NOT NULL").fetchone()[0]
+    assert names == 0
+    again = build_plan(state.snapshot(), os.path.exists)
+    assert [o for o in again.ops if o.kind != "rmdir"] == []

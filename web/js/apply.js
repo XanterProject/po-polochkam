@@ -23,11 +23,13 @@ export function summaryText(s) {
   const n = s.moves | 0;
   const k = s.dirs | 0;
   const skipped = s.skipped_dirs | 0;
+  const renames = s.renames | 0;
   return (
     `Будет перемещено ${formatCount(n)} ${plural(n, "файл", "файла", "файлов")} ` +
     `и ${formatCount(k)} ${plural(k, "папка", "папки", "папок")}, ` +
     `из них ${formatCount(s.to_trash)} в !УДАЛЕНИЕ!, ${formatCount(s.to_unsorted)} в „Не распределённое“; ` +
     `ярлыков ${formatCount(s.links)}; будет удалено пустых папок ${formatCount(s.rmdirs)}.\n` +
+    (renames ? `Переименовать: ${formatCount(renames)}\n` : "") +
     (skipped
       ? `Папок не будет перенесено: ${formatCount(skipped)} — внутри них лежит папка назначения.\n`
       : "") +
@@ -56,11 +58,12 @@ export const CONN_LOST_APPLY = "Соединение потеряно во вр�
 
 export function reportText(r) {
   return `Перемещено файлов: ${formatCount(r.moved)}, папок: ${formatCount(r.moved_dirs)}, ярлыков: ${formatCount(r.links)}, ` +
-    `удалено папок: ${formatCount((r.removed_dirs || []).length)}`;
+    `удалено папок: ${formatCount((r.removed_dirs || []).length)}` +
+    (r.renamed ? `, переименовано: ${formatCount(r.renamed)}` : "");
 }
 
 export function nothingToApply(s) {
-  return !(s.moves || s.dirs || s.links || s.rmdirs);
+  return !(s.moves || s.dirs || s.links || s.rmdirs || s.renames);
 }
 
 export const progressText = (done, total) => `Применение… ${formatCount(done)} из ${formatCount(total)}`;

@@ -9,9 +9,10 @@ SRC = "\\\\srv\\share\\in"
 
 
 def mk_file(id, rel, group_id=None, path=None, root=SRC, kind="file", parent_id=None,
-            loaded=False, x=None, y=None):
+            loaded=False, x=None, y=None, new_name=None):
     name = ntpath.basename(rel)
     return {
+        "new_name": new_name,
         "kind": kind,
         "parent_id": parent_id,
         "loaded": loaded,
@@ -222,7 +223,7 @@ def test_summary_counts():
         links=[{"id": 1, "target_group_id": 1, "container_group_id": 3}],
     )
     plan = build_plan(snap, nothing)
-    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0, "skipped_dirs": 0}
+    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0, "renames": 0, "skipped_dirs": 0}
     assert isinstance(plan, Plan)
 
 
@@ -290,9 +291,10 @@ def test_build_plan_30k_moves_is_fast():
 
 # ---------- итерация 2: папки ----------
 
-def mk_dir(id, rel, group_id=None, path=None, root=SRC, parent_id=None, loaded=False, x=None, y=None):
+def mk_dir(id, rel, group_id=None, path=None, root=SRC, parent_id=None, loaded=False, x=None, y=None,
+           new_name=None):
     return mk_file(id, rel, group_id=group_id, path=path, root=root, kind="dir",
-                   parent_id=parent_id, loaded=loaded, x=x, y=y)
+                   parent_id=parent_id, loaded=loaded, x=x, y=y, new_name=new_name)
 
 
 def ops_of(plan, kind):
@@ -492,7 +494,7 @@ def test_summary_has_dirs_and_token_covers_move_dir():
                    groups=[mk_group(1, "G")])
     plan = build_plan(snap, nothing)
     assert plan.summary == {"moves": 1, "dirs": 1, "to_trash": 0, "to_unsorted": 0,
-                            "links": 0, "rmdirs": 0, "skipped_dirs": 0}
+                            "links": 0, "rmdirs": 0, "renames": 0, "skipped_dirs": 0}
     other = Plan(ops=[Op("move", o.src, o.dst, o.file_id) for o in plan.ops])
     assert plan_token(plan) != plan_token(other)
     assert plan_token(plan) == plan_token(build_plan(snap, nothing))
@@ -655,3 +657,159 @@ def test_item_staying_inside_a_moving_dir_is_refused():
     stay = mk_file(2, "x\\v.txt", root=UNS, parent_id=1, x=1, y=1)  # в пустоте: место — «Не распределённое\\x»
     with pytest.raises(ValueError, match="v.txt"):
         build_plan(mk_snap(files=[ux, stay], groups=[mk_group(1, "G")]), nothing)
+
+
+# --- переименование ---
+
+def test_rename_in_group_dest_name():
+    snap = mk_snap(files=[mk_file(1, "x\\a.pdf", group_id=1, new_name="b.txt")], groups=[mk_group(1, "G")])
+    plan = build_plan(snap, nothing)
+    assert ops_of(plan, "move") == [Op("move", SRC + "\\x\\a.pdf", DEST + "\\G\\b.txt", 1)]
+    assert ops_of(plan, "rename") == [] and plan.summary["renames"] == 0
+
+
+def test_rename_placed_dir_dest_name():
+    snap = mk_snap(files=[mk_dir(1, "x\\Проект", group_id=1, new_name="Работа")], groups=[mk_group(1, "G")])
+    plan = build_plan(snap, nothing)
+    assert ops_of(plan, "move_dir") == [Op("move_dir", SRC + "\\x\\Проект", DEST + "\\G\\Работа", 1)]
+
+
+def test_rename_in_place_becomes_move():
+    f = mk_file(1, "a.pdf", group_id=1, path=DEST + "\\G\\a.pdf", new_name="b.pdf")
+    plan = build_plan(mk_snap(files=[f], groups=[mk_group(1, "G")]), nothing)
+    assert plan.ops == [Op("move", DEST + "\\G\\a.pdf", DEST + "\\G\\b.pdf", 1)]
+    assert plan.summary["moves"] == 1
+
+
+def test_rename_in_place_suffixed_item_is_renamed():
+    # «a (2).pdf» считался стоящим на месте как «a.pdf»; после переименования — уже нет
+    f = mk_file(1, "a (2).pdf", group_id=1, path=DEST + "\\G\\a (2).pdf", new_name="b.pdf")
+    plan = build_plan(mk_snap(files=[f], groups=[mk_group(1, "G")]), nothing)
+    assert plan.ops == [Op("move", DEST + "\\G\\a (2).pdf", DEST + "\\G\\b.pdf", 1)]
+
+
+def test_rename_case_only_in_place_becomes_move_without_suffix():
+    f = mk_file(1, "a.pdf", group_id=1, path=DEST + "\\G\\a.pdf", new_name="A.pdf")
+    on_disk = {ntpath.normcase(DEST + "\\G\\a.pdf")}
+    plan = build_plan(mk_snap(files=[f], groups=[mk_group(1, "G")]), lambda p: ntpath.normcase(p) in on_disk)
+    assert plan.ops == [Op("move", DEST + "\\G\\a.pdf", DEST + "\\G\\A.pdf", 1)]
+
+
+def test_rename_unsorted_uses_new_name():
+    snap = mk_snap(files=[mk_file(1, "x\\a.pdf", new_name="b.pdf"),
+                          mk_file(2, "y.txt", group_id=1, new_name="z.txt")],
+                   groups=[mk_group(1, "!УДАЛЕНИЕ!", kind="trash")])
+    moves = ops_of(build_plan(snap, nothing), "move")
+    assert sorted((o.file_id, o.dst) for o in moves) == [
+        (1, DEST + "\\Не распределённое\\x\\b.pdf"), (2, DEST + "\\!УДАЛЕНИЕ!\\z.txt")]
+
+
+def test_rename_child_of_placed_dir_rename_op_after_move_dir():
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    sub = mk_dir(2, "a\\s", parent_id=1, loaded=True)
+    f = mk_file(3, "a\\s\\f.txt", parent_id=2, new_name="g.txt")
+    snap = mk_snap(files=[d, sub, f], groups=[mk_group(1, "G")])
+    plan = build_plan(snap, nothing)
+    assert plan.ops == [
+        Op("move_dir", SRC + "\\a", DEST + "\\G\\a", 1),
+        Op("rename", DEST + "\\G\\a\\s\\f.txt", DEST + "\\G\\a\\s\\g.txt", 3),
+    ]
+    assert plan.summary["renames"] == 1
+
+
+def test_rename_child_uses_parent_dst_with_suffix():
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    f = mk_file(2, "a\\f.txt", parent_id=1, new_name="g.txt")
+    on_disk = {ntpath.normcase(DEST + "\\G\\a")}
+    plan = build_plan(mk_snap(files=[d, f], groups=[mk_group(1, "G")]),
+                      lambda p: ntpath.normcase(p) in on_disk)
+    assert ops_of(plan, "rename") == [
+        Op("rename", DEST + "\\G\\a (2)\\f.txt", DEST + "\\G\\a (2)\\g.txt", 2)]
+
+
+def test_rename_nested_deeper_first():
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    sub = mk_dir(2, "a\\s", parent_id=1, loaded=True, new_name="t")
+    f = mk_file(3, "a\\s\\f.txt", parent_id=2, new_name="g.txt")
+    plan = build_plan(mk_snap(files=[d, sub, f], groups=[mk_group(1, "G")]), nothing)
+    # путь потомка — до переименования предка; потомок раньше
+    assert ops_of(plan, "rename") == [
+        Op("rename", DEST + "\\G\\a\\s\\f.txt", DEST + "\\G\\a\\s\\g.txt", 3),
+        Op("rename", DEST + "\\G\\a\\s", DEST + "\\G\\a\\t", 2)]
+
+
+def test_rename_expanded_unsorted_dir_renames_ancestors_in_unsorted_paths():
+    d = mk_dir(1, "Проекты", loaded=True, new_name="Работа")
+    sub = mk_dir(2, "Проекты\\s", parent_id=1, loaded=True, new_name="t")
+    f = mk_file(3, "Проекты\\f.txt", parent_id=1)
+    g = mk_file(4, "Проекты\\s\\g.txt", parent_id=2)
+    plan = build_plan(mk_snap(files=[d, sub, f, g]), nothing)
+    assert sorted((o.file_id, o.dst) for o in ops_of(plan, "move")) == [
+        (3, DEST + "\\Не распределённое\\Работа\\f.txt"),
+        (4, DEST + "\\Не распределённое\\Работа\\t\\g.txt")]
+    # обе папки опустели: без переименования, их удалит rmdir
+    assert ops_of(plan, "rename") == []
+    assert ops_of(plan, "rmdir") == [Op("rmdir", None, SRC + "\\Проекты\\s"),
+                                     Op("rmdir", None, SRC + "\\Проекты")]
+
+
+def test_rename_conflict_suffix():
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    f = mk_file(2, "a\\f.txt", parent_id=1, new_name="g.txt")
+    g = mk_file(3, "a\\g.txt", parent_id=1)  # сосед, едущий вместе с папкой
+    plan = build_plan(mk_snap(files=[d, f, g], groups=[mk_group(1, "G")]), nothing)
+    assert ops_of(plan, "rename") == [
+        Op("rename", DEST + "\\G\\a\\f.txt", DEST + "\\G\\a\\g (2).txt", 2)]
+
+
+def test_rename_conflict_suffix_on_disk():
+    d = mk_dir(1, "a", group_id=1, loaded=True, path=DEST + "\\G\\a")
+    f = mk_file(2, "a\\f.txt", parent_id=1, path=DEST + "\\G\\a\\f.txt", new_name="g.txt")
+    on_disk = {ntpath.normcase(p) for p in (DEST + "\\G\\a", DEST + "\\G\\a\\f.txt", DEST + "\\G\\a\\g.txt")}
+    plan = build_plan(mk_snap(files=[d, f], groups=[mk_group(1, "G")]),
+                      lambda p: ntpath.normcase(p) in on_disk)
+    assert plan.ops == [Op("rename", DEST + "\\G\\a\\f.txt", DEST + "\\G\\a\\g (2).txt", 2)]
+    assert plan.summary["renames"] == 1
+
+
+def test_rename_dropped_for_emptied_dir():
+    d = mk_dir(1, "a", loaded=True, new_name="b")
+    f = mk_file(2, "a\\f.txt", parent_id=1, group_id=1)
+    plan = build_plan(mk_snap(files=[d, f], groups=[mk_group(1, "G")]), nothing)
+    assert ops_of(plan, "rename") == []
+    assert ops_of(plan, "rmdir") == [Op("rmdir", None, SRC + "\\a")]
+
+
+def test_rename_expanded_dir_without_known_children_is_renamed():
+    d = mk_dir(1, "a", loaded=True, new_name="b")
+    plan = build_plan(mk_snap(files=[d]), nothing)
+    assert plan.ops == [Op("rename", SRC + "\\a", SRC + "\\b", 1)]
+
+
+def test_rename_expanded_dir_with_staying_subdir_renamed_and_rmdir_follows_new_path():
+    d = mk_dir(1, "a", loaded=True, new_name="b")
+    keep = mk_dir(2, "a\\keep", parent_id=1, loaded=True)  # раскрыта, известных детей нет: остаётся
+    s = mk_dir(3, "a\\s", parent_id=1, loaded=True)
+    f = mk_file(4, "a\\s\\f.txt", parent_id=3, group_id=1)
+    plan = build_plan(mk_snap(files=[d, keep, s, f], groups=[mk_group(1, "G")]), nothing)
+    assert plan.ops == [
+        Op("move", SRC + "\\a\\s\\f.txt", DEST + "\\G\\f.txt", 4),
+        Op("rename", SRC + "\\a", SRC + "\\b", 1),
+        Op("rmdir", None, SRC + "\\b\\s"),  # после переименования папки — по новому пути
+    ]
+
+
+def test_rename_dir_with_in_place_descendant_is_refused():
+    root = DEST
+    d = mk_dir(1, "G", loaded=True, new_name="H", root=root, path=DEST + "\\G")
+    f = mk_file(2, "G\\f.txt", parent_id=1, group_id=1, root=root, path=DEST + "\\G\\f.txt")
+    with pytest.raises(ValueError, match="План"):
+        build_plan(mk_snap(files=[d, f], groups=[mk_group(1, "G")]), nothing)
+
+
+def test_rename_ops_change_plan_token():
+    from sorter.planner import plan_token
+    d = mk_dir(1, "a", loaded=True, new_name="b")
+    d2 = mk_dir(1, "a", loaded=True, new_name="c")
+    assert plan_token(build_plan(mk_snap(files=[d]), nothing)) != \
+        plan_token(build_plan(mk_snap(files=[d2]), nothing))

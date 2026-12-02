@@ -56,6 +56,16 @@ test("summaryText: предупреждение о папках, которые 
   assertEq(summaryText({ moves: 2, dirs: 1, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0, skipped_dirs: 0 }).includes("Папок не будет"), false);
 });
 
+test("summaryText: строка «Переименовать: N» только при renames > 0", () => {
+  const base = { moves: 2, dirs: 0, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0, skipped_dirs: 0 };
+  assertEq(summaryText({ ...base, renames: 3 }),
+    "Будет перемещено 2 файла и 0 папок, из них 0 в !УДАЛЕНИЕ!, 0 в „Не распределённое“; ярлыков 0; будет удалено пустых папок 0.\n" +
+    "Переименовать: 3\n" +
+    "УВЕРЕНЫ? Данное действие не обратимо.");
+  assertEq(summaryText({ ...base, renames: 0 }).includes("Переименовать"), false);
+  assertEq(summaryText(base).includes("Переименовать"), false);
+});
+
 test("resumeText: формы слова «операция»", () => {
   assertEq(resumeText(5), "Предыдущее применение прервано, осталось 5 операций. Продолжить?");
   assertEq(resumeText(1), "Предыдущее применение прервано, осталась 1 операция. Продолжить?");
@@ -73,4 +83,5 @@ test("nothingToApply", () => {
   assertEq(nothingToApply({ moves: 0, links: 1, rmdirs: 0 }), false);
   assertEq(nothingToApply({ moves: 0, dirs: 2, links: 0, rmdirs: 0 }), false);
   assertEq(nothingToApply({ moves: 0, dirs: 0, links: 0, rmdirs: 0, skipped_dirs: 3 }), true);
+  assertEq(nothingToApply({ moves: 0, dirs: 0, links: 0, rmdirs: 0, renames: 1 }), false);
 });
