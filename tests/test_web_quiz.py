@@ -443,3 +443,35 @@ def test_quiz_tag_chains_and_folder_breakdown(chain_env, cdp_page):
     _w(cdp, "document.querySelector('.quiz-body').classList.contains('is-done')", "экран «Готово» — папки не вернулись")
     assert _gid(cdp, "Б-папка") is None and _gid(cdp, "Пустая") is None
     assert not cdp.errors, cdp.errors
+
+
+@pytest.fixture
+def fresh_env(tmp_path):
+    _seed(str(tmp_path / "state.db"))
+    gen = _serve(str(tmp_path / "state.db"), shell=FakeShell())
+    yield next(gen)
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+
+def test_quiz_suggestions_not_clipped_by_scrolling_body(fresh_env, cdp_page):
+    cdp = cdp_page
+    url = fresh_env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.unsorted().length === 6 && !!document.querySelector('.world')", 150)
+    _open(cdp)
+    _type(cdp, "сч")
+    _w(cdp, "document.querySelectorAll('.quiz-sugg-item').length >= 1", "автодополнение")
+    r = cdp.eval("""(() => {
+      const items = [...document.querySelectorAll('.quiz-sugg-item')];
+      const last = items[items.length - 1];
+      const b = last.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      const body = document.querySelector('.quiz-body').getBoundingClientRect();
+      const sg = document.querySelector('.quiz-sugg');
+      return { inView: b.top >= 0 && b.bottom <= innerHeight && b.left >= 0 && b.right <= innerWidth,
+        hitSelf: hit === last, noScroll: sg.scrollHeight <= sg.clientHeight, bodyBottom: body.bottom, itemBottom: b.bottom };
+    })()""")
+    assert r["inView"] and r["hitSelf"] and r["noScroll"], r

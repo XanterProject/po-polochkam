@@ -191,6 +191,15 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
         });
         suggEl.appendChild(b);
       }
+      placeSugg();
+    }
+    // выпадающий список — fixed: тело опроса прокручивается и обрезало бы absolute-список
+    function placeSugg() {
+      if (suggEl.hidden) return;
+      const r = input.getBoundingClientRect();
+      suggEl.style.left = Math.max(8, r.left) + "px";
+      suggEl.style.top = r.bottom + 4 + "px";
+      suggEl.style.maxHeight = Math.max(60, innerHeight - r.bottom - 12) + "px";
     }
     function markSugg() {
       [...suggEl.children].forEach((n, i) => n.classList.toggle("focus", i === sugg.cur));

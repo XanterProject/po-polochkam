@@ -344,7 +344,7 @@ button:hover { border-color: var(--accent); }
 .quiz-tagrow { position: relative; display: flex; gap: 8px; }
 .quiz-input { flex: 1; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; min-width: 0; }
 .quiz-confirm { background: var(--accent); border-color: var(--accent); color: #fff; }
-.quiz-sugg { position: absolute; left: 0; top: 100%; margin-top: 4px; min-width: 240px; z-index: 2; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); overflow: hidden; }
+.quiz-sugg { position: fixed; min-width: 240px; z-index: 3760; overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
 .quiz-sugg[hidden] { display: none; }
 .quiz-sugg-item { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; background: transparent; padding: 5px 10px; }
 .quiz-sugg-item:hover, .quiz-sugg-item.focus { background: color-mix(in srgb, var(--accent) 25%, transparent); }
