@@ -66,6 +66,13 @@ test("summaryText: строка «Переименовать: N» только �
   assertEq(summaryText(base).includes("Переименовать"), false);
 });
 
+test("summaryText: «Не будет переименовано: N» только при renames_skipped > 0", () => {
+  const base = { moves: 2, dirs: 0, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0, skipped_dirs: 0 };
+  assertEq(summaryText({ ...base, renames: 1, renames_skipped: 2 }).endsWith(
+    "Переименовать: 1\nНе будет переименовано: 2\nУВЕРЕНЫ? Данное действие не обратимо."), true);
+  assertEq(summaryText({ ...base, renames_skipped: 0 }).includes("Не будет переименовано"), false);
+});
+
 test("resumeText: формы слова «операция»", () => {
   assertEq(resumeText(5), "Предыдущее применение прервано, осталось 5 операций. Продолжить?");
   assertEq(resumeText(1), "Предыдущее применение прервано, осталась 1 операция. Продолжить?");

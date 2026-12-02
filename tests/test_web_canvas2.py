@@ -287,6 +287,9 @@ TRANSITION_JS = """((sel) => { const e = document.querySelector(sel); const s = 
 
 def test_neighbours_move_with_the_collapse_animation(page):
     cdp, ids = page, page.ids
+    # длительности переходов зависят от prefers-reduced-motion, а headless Edge берёт его из настроек
+    # анимации Windows: без эмуляции тест зависит от машины
+    cdp.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "no-preference"}])
     frames(cdp)
     cdp.eval("new Promise((r) => setTimeout(r, 100))")  # .fresh снимается на следующих кадрах
     frames(cdp)

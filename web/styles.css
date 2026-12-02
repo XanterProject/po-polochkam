@@ -262,7 +262,7 @@ button:hover { border-color: var(--accent); }
 .ctx-item:hover:not(.disabled), .ctx-item.focus:not(.disabled) { background: color-mix(in srgb, var(--accent) 25%, transparent); }
 .ctx-item.disabled { opacity: .4; cursor: default; }
 .ctx-sep { height: 0; margin: 4px 6px; border-top: 1px solid var(--border); }
-.ctx-item.danger { border: 1px solid var(--danger); }
+.ctx-item.danger { box-shadow: inset 0 0 0 1px var(--danger); }
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 3800; display: flex; align-items: center; justify-content: center;
   background: rgba(0, 0, 0, .45); opacity: 0; transition: opacity var(--t-med) var(--ease);
@@ -415,6 +415,9 @@ button:hover { border-color: var(--accent); }
 .modal.settings { width: min(520px, calc(100vw - 32px)); height: min(520px, calc(100vh - 32px)); }
 .settings-body { flex: 1; min-height: 0; overflow: auto; padding-right: 6px; margin-bottom: 14px; }
 .settings-section { margin-bottom: 14px; }
+.settings-section .help-debug { margin-top: 10px; }
+.settings-section .help-shutdown { margin-left: 8px; }
+.settings-section .help-debug:not([hidden]) + .help-shutdown { margin-left: 0; }
 .settings-check { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
 .settings-themes { display: flex; gap: 20px; }
 .settings-footer { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; text-align: center; }

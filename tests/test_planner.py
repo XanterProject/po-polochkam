@@ -223,7 +223,7 @@ def test_summary_counts():
         links=[{"id": 1, "target_group_id": 1, "container_group_id": 3}],
     )
     plan = build_plan(snap, nothing)
-    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0, "renames": 0, "skipped_dirs": 0}
+    assert plan.summary == {"moves": 4, "dirs": 0, "to_trash": 2, "to_unsorted": 1, "links": 1, "rmdirs": 0, "renames": 0, "renames_skipped": 0, "skipped_dirs": 0}
     assert isinstance(plan, Plan)
 
 
@@ -494,7 +494,8 @@ def test_summary_has_dirs_and_token_covers_move_dir():
                    groups=[mk_group(1, "G")])
     plan = build_plan(snap, nothing)
     assert plan.summary == {"moves": 1, "dirs": 1, "to_trash": 0, "to_unsorted": 0,
-                            "links": 0, "rmdirs": 0, "renames": 0, "skipped_dirs": 0}
+                            "links": 0, "rmdirs": 0, "renames": 0, "renames_skipped": 0,
+                            "skipped_dirs": 0}
     other = Plan(ops=[Op("move", o.src, o.dst, o.file_id) for o in plan.ops])
     assert plan_token(plan) != plan_token(other)
     assert plan_token(plan) == plan_token(build_plan(snap, nothing))
@@ -665,7 +666,8 @@ def test_rename_in_group_dest_name():
     snap = mk_snap(files=[mk_file(1, "x\\a.pdf", group_id=1, new_name="b.txt")], groups=[mk_group(1, "G")])
     plan = build_plan(snap, nothing)
     assert ops_of(plan, "move") == [Op("move", SRC + "\\x\\a.pdf", DEST + "\\G\\b.txt", 1)]
-    assert ops_of(plan, "rename") == [] and plan.summary["renames"] == 0
+    # переименование делается самим переносом, но в сводке считается
+    assert ops_of(plan, "rename") == [] and plan.summary["renames"] == 1
 
 
 def test_rename_placed_dir_dest_name():
@@ -807,7 +809,8 @@ def test_rename_dir_with_in_place_descendant_dropped_rest_planned():
     plan = build_plan(mk_snap(files=[d, f, other], groups=[mk_group(1, "G")]), nothing)
     assert plan.ops == [Op("move", SRC + "\\x\\o.txt", DEST + "\\G\\p.txt", 3),
                         Op("rmdir", None, SRC + "\\x")]
-    assert plan.summary["renames"] == 0
+    assert plan.summary["renames"] == 1  # o.txt -> p.txt переносом
+    assert plan.summary["renames_skipped"] == 1  # G -> H не будет
 
 
 def test_rename_in_place_conflict_back_to_own_name_is_no_op():
@@ -818,6 +821,37 @@ def test_rename_in_place_conflict_back_to_own_name_is_no_op():
                       lambda p: ntpath.normcase(p) in on_disk)
     assert plan.ops == []
     assert plan.summary["moves"] == 0
+    assert plan.summary["renames_skipped"] == 1 and plan.summary["renames"] == 0
+
+
+def test_rename_child_conflict_back_to_own_name_is_counted_skipped():
+    # потомок едущей папки: «g (2).txt» -> «g.txt», а «g.txt» занят соседом — имя не изменится
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    f = mk_file(2, "a\\g (2).txt", parent_id=1, new_name="g.txt")
+    g = mk_file(3, "a\\g.txt", parent_id=1)
+    plan = build_plan(mk_snap(files=[d, f, g], groups=[mk_group(1, "G")]), nothing)
+    assert ops_of(plan, "rename") == []
+    assert plan.summary["renames_skipped"] == 1
+
+
+def test_renamed_dir_holding_destination_is_counted_skipped():
+    root = "D:\\Share"
+    outer = mk_dir(1, "A", root=root, loaded=True, new_name="Z")  # назначение внутри A
+    snap = mk_snap(files=[outer], destination="D:\\Share\\A\\Dest")
+    plan = build_plan(snap, nothing)
+    assert plan.ops == []
+    assert plan.summary["renames_skipped"] == 1
+
+
+def test_renames_summary_counts_moves_and_rename_ops():
+    d = mk_dir(1, "a", group_id=1, loaded=True)
+    f = mk_file(2, "a\\f.txt", parent_id=1, new_name="g.txt")       # rename-операция
+    m = mk_file(3, "x\\m.txt", group_id=1, new_name="n.txt")          # переименование переносом
+    k = mk_dir(4, "y\\k", group_id=1, new_name="K2")                  # папка переносом
+    plain = mk_file(5, "x\\p.txt", group_id=1)                        # без переименования
+    plan = build_plan(mk_snap(files=[d, f, m, k, plain], groups=[mk_group(1, "G")]), nothing)
+    assert plan.summary["renames"] == 3
+    assert plan.summary["renames_skipped"] == 0
 
 
 def test_rename_in_place_dir_conflict_back_to_own_name_is_no_op():
@@ -827,6 +861,7 @@ def test_rename_in_place_dir_conflict_back_to_own_name_is_no_op():
                       lambda p: ntpath.normcase(p) in on_disk)
     assert plan.ops == []
     assert plan.summary["dirs"] == 0
+    assert plan.summary["renames_skipped"] == 1
 
 
 def test_rename_ops_change_plan_token():

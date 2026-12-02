@@ -374,11 +374,13 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         own = nrm(f["path"])
         return lambda p: nrm(p) != own and taken(p)
 
+    renames_skipped = 0  # переименования, которые применение не выполнит (✎ останется)
     for f, desired, kind in pending_files:
         dst = unique_path(desired, not_self(taken_file, f))
         reserved.add(nrm(dst))
         if dst == f["path"]:  # переименование упёрлось в конфликт: уже лежит под этим именем
             in_place.append(f["path"])
+            renames_skipped += renamed_on_disk(f)
             continue
         moves.append(Op("move", f["path"], dst, f["id"]))
         kind_of[f["id"]] = kind
@@ -390,6 +392,7 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         if dst == f["path"]:  # переименование упёрлось в конфликт: уже лежит под этим именем
             in_place.append(f["path"])
             ancestors_into(nrm(f["path"]), kept_dirs)
+            renames_skipped += renamed_on_disk(f)
             continue
         ancestors_into(nrm(dst), implicit)
         moves.append(Op("move_dir", f["path"], dst, f["id"]))
@@ -449,8 +452,12 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
     rmdir_paths = [d for nd, (d, _) in sorted(cand.items(), key=lambda kv: (-kv[1][1], kv[0]))
                    if nd not in busy and not under_moved_dir(nd)]
 
-    renames = _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implicit, exists,
-                            is_dir, holds_dest, inside_by_chain, inside_by_path, nrm, ndir)
+    renames, skipped = _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implicit,
+                                     exists, is_dir, holds_dest, inside_by_chain, inside_by_path,
+                                     renamed_on_disk, nrm, ndir)
+    renames_skipped += skipped
+    # «Переименовать: N» — все переименования: отдельные операции и переносы под новым именем
+    n_renames = len(renames) + sum(1 for o in moves if renamed_on_disk(by_id[o.file_id]))
 
     shortcuts: list[Op] = []
     for ln in sorted(snap["links"], key=lambda x: x["id"]):
@@ -477,7 +484,8 @@ def build_plan(snap: dict, exists: Callable[[str], bool],
         ops=moves + renames + shortcuts + rmdirs,
         summary={"moves": n_files, "dirs": len(moves) - n_files, "to_trash": to_trash,
                  "to_unsorted": to_unsorted, "links": len(shortcuts), "rmdirs": len(rmdirs),
-                 "renames": len(renames), "skipped_dirs": skipped_dirs},
+                 "renames": n_renames, "renames_skipped": renames_skipped,
+                 "skipped_dirs": skipped_dirs},
     )
 
 
@@ -498,18 +506,26 @@ def _after_renames(path: str, renames: list[Op], nrm) -> str:
 
 
 def _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implicit, exists,
-                  is_dir, holds_dest, inside_by_chain, inside_by_path, nrm, ndir) -> list[Op]:
+                  is_dir, holds_dest, inside_by_chain, inside_by_path, renamed_on_disk,
+                  nrm, ndir) -> tuple[list[Op], int]:
     """Операции `rename` для переименованных элементов, которые сами не переезжают:
     потомки переносимых целиком папок и раскрытые нераспределённые папки (по содержимому).
 
     src — путь, где элемент окажется после всех переносов (префикс переносимой папки-предка
     заменён её dst); dst — тот же каталог с новым именем, конфликт — « (N)». Порядок —
-    глубже по src раньше: путь потомка считается до переименования предка."""
+    глубже по src раньше: путь потомка считается до переименования предка.
+    Второе значение — сколько переименований выполнено не будет (папка держит назначение,
+    внутри стоит элемент на месте, конфликт имён вернул текущее имя)."""
     wanted_ids = {f["id"] for f, _, _ in wanted}
-    cands = [f for f in items if f.get("new_name") and f["id"] not in wanted_ids
-             and not (is_dir(f) and holds_dest(f))]
+    cands, skipped = [], 0
+    for f in items:
+        if f.get("new_name") and f["id"] not in wanted_ids:
+            if is_dir(f) and holds_dest(f):
+                skipped += renamed_on_disk(f)
+            else:
+                cands.append(f)
     if not cands:
-        return []
+        return [], skipped
 
     dir_moves = {nrm(o.src): o.dst for o in moves if o.kind == "move_dir"}
     move_dst = {nrm(o.src): o.dst for o in moves}
@@ -572,10 +588,12 @@ def _plan_renames(items, wanted, moves, in_place, rmdir_paths, reserved, implici
         desired = ntpath.join(ndir(src), f["new_name"])
         dst = unique_path(desired, lambda p, own=own: nrm(p) != own and taken(p), is_dir=is_dir(f))
         if dst == src:
+            skipped += renamed_on_disk(f)
             continue
         if is_dir(f) and any(_under(ipn, own) for ipn in in_place_n):
+            skipped += renamed_on_disk(f)
             continue  # внутри элемент, который должен остаться на месте: имя папки не меняем
         reserved.add(nrm(dst))
         planned.append(Op("rename", src, dst, f["id"]))
     planned.sort(key=lambda o: (-nrm(o.src).count("\\"), o.file_id))
-    return planned
+    return planned, skipped

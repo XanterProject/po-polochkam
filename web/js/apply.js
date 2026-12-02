@@ -23,13 +23,15 @@ export function summaryText(s) {
   const n = s.moves | 0;
   const k = s.dirs | 0;
   const skipped = s.skipped_dirs | 0;
-  const renames = s.renames | 0;
+  const renames = s.renames | 0; // отдельные переименования + переносы под новым именем
+  const renamesSkipped = s.renames_skipped | 0;
   return (
     `Будет перемещено ${formatCount(n)} ${plural(n, "файл", "файла", "файлов")} ` +
     `и ${formatCount(k)} ${plural(k, "папка", "папки", "папок")}, ` +
     `из них ${formatCount(s.to_trash)} в !УДАЛЕНИЕ!, ${formatCount(s.to_unsorted)} в „Не распределённое“; ` +
     `ярлыков ${formatCount(s.links)}; будет удалено пустых папок ${formatCount(s.rmdirs)}.\n` +
     (renames ? `Переименовать: ${formatCount(renames)}\n` : "") +
+    (renamesSkipped ? `Не будет переименовано: ${formatCount(renamesSkipped)}\n` : "") +
     (skipped
       ? `Папок не будет перенесено: ${formatCount(skipped)} — внутри них лежит папка назначения.\n`
       : "") +

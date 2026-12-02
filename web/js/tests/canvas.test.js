@@ -108,6 +108,19 @@ const frames = async (n = 2) => {
 };
 const vfile = (id, name, x, y, extra = {}) => ({ ...file(id, name, null), x, y, ...extra });
 
+test("ext badge follows the display name of a renamed file", async () => {
+  const t = setup({ files: [vfile(1, "a.txt", 300, 200, { ext: "txt", new_name: "a.pdf" }),
+                            vfile(2, "b.txt", 300, 260, { ext: "txt", new_name: "b" })] });
+  try {
+    await frames();
+    const badge = (id) => t.el.querySelector(`.card-file[data-id="${id}"] .ext-badge`);
+    assertEq([badge(1).textContent, badge(1).hidden], ["PDF", false]);
+    assertEq(badge(2).hidden, true);
+  } finally {
+    t.done();
+  }
+});
+
 test("void items and folder cards render at x,y and are hit-testable", async () => {
   const t = setup({
     groups: [group(1, "G", null, { x: 1000, y: 1000 })],

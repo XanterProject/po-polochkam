@@ -2,6 +2,7 @@
 import json
 import os
 import glob
+import re
 import sqlite3
 from datetime import datetime
 from typing import Callable
@@ -160,18 +161,43 @@ def _make_backup(path: str, version: int) -> str:
     while os.path.exists(target):
         target = f"{prefix}{stamp}-{n}"
         n += 1
-    src = sqlite3.connect(path)
-    dst = sqlite3.connect(target)
     try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
+        _copy_db(path, target)
+    except (sqlite3.Error, OSError) as e:
+        try:  # частичная копия бесполезна и вводит в заблуждение
+            os.remove(target)
+        except OSError:
+            pass
+        raise DbVersionError(
+            f"Не удалось сделать копию базы {path} перед обновлением: {e}. База не изменена."
+        ) from e
     return target
 
 
+def _copy_db(path: str, target: str) -> None:
+    src = sqlite3.connect(path)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+_BAK_RE = re.compile(r"\.bak-v\d+-(\d{8}-\d{6})(?:-(\d+))?$")
+
+
 def _prune_backups(path: str, version: int) -> None:
-    baks = sorted(glob.glob(glob.escape(f"{path}.bak-v{version}-") + "*"))
+    """Хранит KEEP_BACKUPS самых новых копий всех версий схемы — по метке времени в имени
+    (не по имени целиком: v2-… и v3-… сортировались бы по номеру версии)."""
+    stamped = []
+    for f in glob.glob(glob.escape(f"{path}.bak-v") + "*-*"):
+        m = _BAK_RE.search(f[len(path):])
+        if m:
+            stamped.append(((m.group(1), int(m.group(2) or 1)), f))
+    baks = [f for _, f in sorted(stamped)]
     for old in baks[:-KEEP_BACKUPS]:
         try:
             os.remove(old)

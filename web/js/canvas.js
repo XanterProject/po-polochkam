@@ -5,7 +5,7 @@ import { buildVoidIndex } from "./voidindex.js";
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { fillChips } from "./tagsbar.js";
-import { displayName, isRenamed } from "./names.js";
+import { displayName, displayExt, isRenamed } from "./names.js";
 import { newGroupColor } from "./prefs.js";
 
 export const LOD_ZOOM = 0.35;
@@ -180,8 +180,9 @@ export function createCanvas(el, store, camera, conn) {
     mark.hidden = !isRenamed(f);
     mark.title = isRenamed(f) ? f.name : "";
     const badge = n.querySelector(".ext-badge");
-    badge.textContent = dir ? "" : extBadge(f.ext);
-    badge.hidden = dir || !f.ext;
+    const ext = displayExt(f);
+    badge.textContent = dir ? "" : extBadge(ext);
+    badge.hidden = dir || !ext;
     fillChips(n.querySelector(".tags-slot"), tags);
   }
   function fillLink(n, b) {
@@ -495,6 +496,10 @@ export function createCanvas(el, store, camera, conn) {
       camera.animateTo({ x, y, zoom });
     },
     toggleCollapse,
+    // Мировая точка в центре видимой части полотна (куда ставить новую группу без точки клика).
+    viewCenter() {
+      return camera.screenToWorld({ x: (el.clientWidth || 0) / 2, y: (el.clientHeight || 0) / 2 });
+    },
     // Показывает карточку-ярлык: раскрывает контейнер, подводит камеру, подсвечивает на пару секунд.
     revealLink(id) {
       const l = store.links().find((x) => x.id === id);

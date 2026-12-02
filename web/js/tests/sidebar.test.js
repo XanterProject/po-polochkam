@@ -64,6 +64,12 @@ test("filesWord / itemsWord pluralise in Russian", () => {
   assertEq([1, 3, 12, 101].map(itemsWord), ["1 элемент", "3 элемента", "12 элементов", "101 элемент"]);
 });
 
+test("row ext follows the display name of a renamed file", async () => {
+  const t = setup([pdf(1, "a.txt", null, { ext: "txt", new_name: "a.pdf" })]);
+  assertEq(t.rowByName("a.pdf").querySelector(".row-ext").textContent, "PDF");
+  t.done();
+});
+
 test("tree from flat data: root, folders first, ext badge, placed hidden, survivors under root", async () => {
   const t = setup([
     pdf(1, "b.pdf"), dir(2, "Папка"), pdf(3, "a.pdf", null, { rel_path: "Пропавшая\\a.pdf" }),

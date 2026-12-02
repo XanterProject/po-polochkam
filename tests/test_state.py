@@ -520,6 +520,14 @@ def test_rename_rejects(state, add_file, bad):
     assert any("а" <= ch.lower() <= "я" for ch in e.value.message)
 
 
+@pytest.mark.parametrize("bad", ["a\x00b", "a\tb.txt", "line\nbreak", "x\x1f"])
+def test_rename_rejects_control_characters(state, add_file, bad):
+    f = add_file("a.txt")
+    with pytest.raises(ValidationError) as e:
+        state.rename_item(f, bad)
+    assert "управляющ" in e.value.message
+
+
 def test_rename_missing_item(state):
     with pytest.raises(ValidationError):
         state.rename_item(999, "x")

@@ -162,7 +162,7 @@ def test_preview_summary(client, tmp_path):
         recv_type(ws, "patch")
         ws.send_json({"type": "apply.preview", "req": 2})
         prev = recv_type(ws, "apply_preview")
-        assert prev["summary"] == {"moves": 0, "dirs": 0, "to_trash": 0, "to_unsorted": 0, "links": 0, "rmdirs": 0, "renames": 0, "skipped_dirs": 0}
+        assert prev["summary"] == {"moves": 0, "dirs": 0, "to_trash": 0, "to_unsorted": 0, "links": 0, "rmdirs": 0, "renames": 0, "renames_skipped": 0, "skipped_dirs": 0}
     finally:
         ws.__exit__(None, None, None)
 

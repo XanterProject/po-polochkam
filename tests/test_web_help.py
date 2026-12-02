@@ -211,7 +211,8 @@ def test_shutdown_confirm_screen_and_no_reconnect(page):
     })()""")
     _click_el(cdp, "#settings-btn", dx=5, dy=5)
     _modal(cdp, ".modal.settings")
-    _click_el(cdp, ".help-debug-btn")
+    # «Выключить программу» — прямо в разделе «Сервис», без раскрытия «Отладки»
+    assert cdp.eval("document.querySelector('.help-debug').hidden && !document.querySelector('.help-debug').contains(document.querySelector('.help-shutdown'))")
     _click_el(cdp, ".help-shutdown")
     _modal(cdp, ".modal.danger")
     # опасное окно: фокус на «Отмена», Enter не выключает

@@ -225,6 +225,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
     function closeList() {
       if (!list) return false;
       list.el.remove();
+      if (list.head) list.head.remove();
       list = null;
       return true;
     }
@@ -233,13 +234,20 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
       const n = list.el.children[list.cur];
       if (n && n.scrollIntoView) n.scrollIntoView({ block: "nearest" });
     }
-    function openList(groups, tag, attach, onPick = null) {
+    // heading — заголовок над списком (вне listbox: индексы детей = индексы групп)
+    function openList(groups, tag, attach, onPick = null, heading = null) {
       closeList();
       const paths = new Map(buildGroupPaths(store.groups()).map((p) => [p.id, p.path]));
       const box = el("div", "quiz-list");
       box.setAttribute("role", "listbox");
       box.tabIndex = 0;
-      list = { el: box, items: groups.map((g) => g.id), cur: 0, tag, attach, onPick };
+      const head = heading ? el("div", "quiz-list-head", heading) : null;
+      if (head) {
+        head.id = `quiz-list-head-${Date.now()}`;
+        box.setAttribute("aria-labelledby", head.id);
+        listHost.appendChild(head);
+      }
+      list = { el: box, head, items: groups.map((g) => g.id), cur: 0, tag, attach, onPick };
       for (const g of groups) {
         const b = btn("group-item quiz-group", paths.get(g.id) || g.name);
         b.dataset.id = g.id;
@@ -324,7 +332,10 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
       if (r.mode === "single") return assignAndNext(f, r.groups[0].id);
       if (r.mode === "choose") return openList(r.groups, r.tag, false);
       const { parents, missing } = r.create;
-      if (parents.length > 1) return openList(parents, null, false, (gid) => createChain(f, gid, missing));
+      if (parents.length > 1) {
+        const name = (tagByName(missing[0]) || { name: missing[0] }).name;
+        return openList(parents, null, false, (gid) => createChain(f, gid, missing), `Где создать „${name}“?`);
+      }
       createChain(f, parents.length ? parents[0].id : null, missing);
     }
     const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase(); // как casefold на сервере
@@ -358,7 +369,9 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
           const p = pid;
           let g = childByName(p, name);
           if (!g) {
-            await conn.send("group.create", { name, parent_id: p, x: 0, y: 0, color: newGroupColor() });
+            // группа верхнего уровня — в центр видимой части полотна (подгруппы раскладывает сервер)
+            const at = p === null && canvas && canvas.viewCenter ? canvas.viewCenter() : { x: 0, y: 0 };
+            await conn.send("group.create", { name, parent_id: p, x: at.x, y: at.y, color: newGroupColor() });
             if (!(await untilStore(store, () => childByName(p, name)))) throw noAnswer();
             g = childByName(p, name);
           }

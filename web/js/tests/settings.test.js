@@ -41,6 +41,11 @@ test("settings: окно, панель «Отладка» запрашивает
   await until(() => q(".modal.settings"), "настройки");
   assertEq(q(".help-debug").hidden, true);
   assertEq(q(".settings-section") !== null, true);
+  // «Выключить программу» — прямой пункт «Сервиса», не внутри панели «Отладка»
+  const svc = [...top().querySelectorAll(".settings-section")].find((s) => s.textContent.includes("Сервис"));
+  assertEq(q(".help-shutdown").parentElement, svc);
+  assertEq(q(".help-debug").contains(q(".help-shutdown")), false);
+  assertEq(q(".help-shutdown").offsetParent !== null, true);
   q(".help-debug-btn").click();
   assertEq(q(".help-debug").hidden, false);
   await until(() => nb(q(".help-debug-grid").textContent).includes("Версия схемы БД2"), "данные");
@@ -56,8 +61,7 @@ test("settings: «Выключить программу» — danger-подтв�
   const t = mk();
   const p = t.help.open();
   await until(() => q(".modal.settings"), "настройки");
-  q(".help-debug-btn").click();
-  q(".help-shutdown").click();
+  q(".help-shutdown").click(); // прямо в разделе «Сервис», «Отладку» раскрывать не нужно
   await until(() => q(".modal.danger"), "подтверждение");
   q(".modal.danger .modal-cancel").click(); // отказ
   await until(() => !document.querySelector(".modal.danger"), "окно подтверждения закрыто");
@@ -79,8 +83,7 @@ test("settings: отказ сервера в выключении (идёт пр
   const t = mk({ "app.shutdown": () => Promise.reject(new Error("Идёт применение")) });
   const p = t.help.open();
   await until(() => q(".modal.settings"), "настройки");
-  q(".help-debug-btn").click();
-  q(".help-shutdown").click();
+  q(".help-shutdown").click(); // прямо в разделе «Сервис», «Отладку» раскрывать не нужно
   await until(() => q(".modal.danger"), "подтверждение");
   q(".modal.danger .modal-ok").click();
   await until(() => t.root.querySelector(".toast"), "тост");

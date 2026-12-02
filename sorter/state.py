@@ -316,6 +316,8 @@ class State:
             raise ValidationError("Имя не может быть длиннее 255 символов")
         if _FORBIDDEN_CHARS.search(name):
             raise ValidationError('Имя не может содержать символы \\ / : * ? " < > |')
+        if any(ord(ch) < 0x20 for ch in name):
+            raise ValidationError("Имя не может содержать управляющие символы (табуляцию, перевод строки и т. п.)")
         if name.endswith(".") or name.endswith(" "):
             raise ValidationError("Имя не может оканчиваться точкой или пробелом")
         if name.split(".")[0].strip().upper() in _RESERVED:

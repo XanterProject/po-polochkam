@@ -2,7 +2,7 @@
 // виртуальный список видимых узлов, выдвижение.
 import { rootKey } from "./store.js";
 import { showToast } from "./toast.js";
-import { displayName, isRenamed } from "./names.js";
+import { displayName, displayExt, isRenamed } from "./names.js";
 
 export const ROW_H = 28;
 const OVERSCAN = 6;
@@ -175,7 +175,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
       }
     } else {
       icon.textContent = "";
-      ext.textContent = normExt(f.ext).toUpperCase();
+      ext.textContent = normExt(displayExt(f)).toUpperCase();
     }
   }
 

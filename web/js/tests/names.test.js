@@ -1,11 +1,19 @@
 import { test, assertEq } from "./harness.js";
-import { displayName, isRenamed, stemRange } from "../names.js";
+import { displayName, displayExt, isRenamed, stemRange } from "../names.js";
 import { convertFolder } from "../convert.js";
 
 test("displayName: new_name wins, null/undefined falls back to name", () => {
   assertEq(displayName({ name: "a.txt", new_name: "b.txt" }), "b.txt");
   assertEq(displayName({ name: "a.txt", new_name: null }), "a.txt");
   assertEq(displayName({ name: "a.txt" }), "a.txt");
+});
+
+test("displayExt: from the display name when renamed, stored ext otherwise, none for folders", () => {
+  assertEq(displayExt({ name: "a.txt", ext: "txt", new_name: "a.PDF" }), "pdf");
+  assertEq(displayExt({ name: "a.txt", ext: "txt", new_name: "a" }), "");
+  assertEq(displayExt({ name: "a.txt", ext: "txt", new_name: ".gitignore" }), "");
+  assertEq(displayExt({ name: "a.txt", ext: ".txt", new_name: null }), ".txt");
+  assertEq(displayExt({ name: "Папка", kind: "dir", ext: "", new_name: "П.v2" }), "");
 });
 
 test("isRenamed: only a non-null new_name", () => {

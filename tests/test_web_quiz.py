@@ -488,3 +488,34 @@ def test_quiz_suggestions_not_clipped_by_scrolling_body(fresh_env, cdp_page):
     assert cdp.eval("""(() => { const it = document.querySelector('.quiz-sugg-item'); const b = it.getBoundingClientRect();
       return b.top >= 0 && b.bottom <= innerHeight && document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2) === it; })()"""),         "список обрезан"
     assert not cdp.errors, cdp.errors
+
+
+def test_quiz_chain_new_top_level_centered_and_parent_choice_heading(fresh_env, cdp_page):
+    cdp = cdp_page
+    url = fresh_env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.unsorted().length === 6 && !!document.querySelector('.world')", 150)
+    cdp.eval("window.__app.camera.set({ x: 5000, y: 3000, zoom: 1 })")
+    _open(cdp)
+    # ---- два родителя с тегом «Дубль»: список с заголовком ----
+    _type(cdp, "Дубль, Вложенная")
+    _key(cdp, "Enter")
+    _w(cdp, "document.querySelectorAll('.quiz-group').length === 2", "выбор родителя")
+    assert cdp.eval("document.querySelector('.quiz-list-head').textContent") == "Где создать „Вложенная“?"
+    _key(cdp, "Escape")
+    _w(cdp, "!document.querySelector('.quiz-list') && !document.querySelector('.quiz-list-head')", "список и заголовок закрыты")
+    cdp.eval("document.querySelector('.quiz-input').value = ''")
+    # ---- цепочка из новых тегов: группа верхнего уровня — в центре видимого полотна ----
+    _type(cdp, "Космос, Ракеты")
+    _key(cdp, "Enter")
+    _w(cdp, "!!document.querySelector('.modal-backdrop.open')", "окно подтверждения")
+    _click(cdp, *_center(cdp, ".modal-backdrop.open .modal-ok"))
+    _w(cdp, "!!window.__app.store.groups().find((g) => g.name === 'Ракеты')", "цепочка создана")
+    got = cdp.eval("""(() => { const g = window.__app.store.groups().find((g) => g.name === 'Космос');
+      const c = window.__app.camera.screenToWorld({ x: document.getElementById('canvas').clientWidth / 2,
+                                                    y: document.getElementById('canvas').clientHeight / 2 });
+      return { pid: g.parent_id, x: g.x, y: g.y, cx: c.x, cy: c.y }; })()""")
+    assert got["pid"] is None
+    assert abs(got["x"] - got["cx"]) < 2 and abs(got["y"] - got["cy"]) < 2, got
+    assert got["x"] > 4000, got
+    assert not cdp.errors, cdp.errors

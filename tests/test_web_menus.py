@@ -182,7 +182,9 @@ def _calls(shell, n, cdp):
 def test_file_menu_sidebar_digits_and_clicks(page):
     cdp, shell = page, page.shell
     base = len(shell.calls)
-    fid = int(cdp.eval("document.querySelector('.vl-row[data-id]').dataset.id"))
+    # фикстура ждёт store и полотно, но не отрисовку дерева: под нагрузкой строк ещё может не быть
+    _w(cdp, "!!document.querySelector('.vl-row[data-index=\"1\"][data-id]')", "строки дерева")
+    fid = int(cdp.eval("document.querySelector('.vl-row[data-index=\"1\"]').dataset.id"))
     for digit in "123":
         _right_click(cdp, *_row(cdp))
         _menu(cdp)
@@ -192,8 +194,9 @@ def test_file_menu_sidebar_digits_and_clicks(page):
         _w(cdp, NO_MENU)
     # «Свойства» теперь окно в браузере (файлы демо-данных на диске не существуют — вместо окна тост);
     # Windows-диалог открывается кнопкой внутри окна (test_web_help)
-    _w(cdp, "!!document.querySelector('.toast')", "тост: свойства недоступны")
-    assert cdp.eval("document.querySelector('.toast').textContent") == "Файл не найден"
+    # ждём именно этот тост: первый попавшийся .toast может быть другим (порядок недетерминирован)
+    _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent === 'Файл не найден')",
+       "тост: свойства недоступны")
     assert not cdp.eval("document.querySelector('.modal.props')")
     assert [c[0] for c in _calls(shell, base + 2, cdp)[base:]] == ["open", "reveal"]
     path = cdp.eval(f"window.__app.store.file({fid}).path")

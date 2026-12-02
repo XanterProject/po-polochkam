@@ -71,7 +71,8 @@ export function createSettings({ conn, store, overlayRoot = document.getElementB
 
       const svc = section("Сервис");
       debug = buildDebugPanel({ store, conn, onShutdown: () => shutdown(() => finish(true)) });
-      svc.append(debug.button, debug.panel);
+      // «Выключить программу» — отдельный пункт раздела, не внутри раскрываемой «Отладки»
+      svc.append(debug.button, debug.panel, debug.shutdown);
       dialog.appendChild(body);
 
       const row = el("div", "modal-buttons help-buttons");

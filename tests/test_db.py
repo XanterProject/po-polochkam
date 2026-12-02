@@ -65,14 +65,14 @@ def p(tmp_path):
 
 def test_migrates_v2_in_place(p):
     make_db(p)
-    ino = os.path.getsize(p)
+    ino = os.stat(p).st_ino
     conn = db.connect(p)
     assert version_of(p) == 3
     assert counts(p) == [1, 1, 2, 1]
     rows = conn.execute("SELECT new_name, converted_group_id, group_id FROM files").fetchall()
     assert all(r["new_name"] is None and r["converted_group_id"] is None and r["group_id"] == 1 for r in rows)
     conn.close()
-    assert os.path.exists(p) and ino > 0
+    assert os.stat(p).st_ino == ino  # тот же файл, не пересоздан
     assert not glob.glob(p + ".old-*")
 
 
@@ -95,6 +95,41 @@ def test_keeps_three_backups(p):
     left = sorted(glob.glob(p + ".bak-v2-*"))
     assert len(left) == 3
     assert old[0] not in left and old[1] not in left
+
+
+def test_prunes_backups_across_versions_by_timestamp(p):
+    make_db(p)
+    names = {
+        "v2a": f"{p}.bak-v2-20200101-000000",
+        "v3a": f"{p}.bak-v3-20200102-000000",
+        "v2b": f"{p}.bak-v2-20200103-000000",
+        "v3b": f"{p}.bak-v3-20200104-000000",
+    }
+    for o in names.values():
+        open(o, "wb").write(b"x")
+    db.connect(p).close()
+    left = set(glob.glob(p + ".bak-v*-*"))
+    assert len(left) == 3
+    assert names["v2b"] in left and names["v3b"] in left  # плюс новая v2 от этой миграции
+    assert names["v2a"] not in left and names["v3a"] not in left
+
+
+def test_backup_failure_refuses_migration(p, tmp_path, monkeypatch):
+    make_db(p)
+    before = open(p, "rb").read()
+
+    def failing_copy(src, target):
+        open(target, "wb").write(b"partial")
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(db, "_copy_db", failing_copy)
+    with pytest.raises(db.DbVersionError) as ei:
+        db.connect(p)
+    msg = str(ei.value)
+    assert "Не удалось сделать копию базы" in msg and "disk full" in msg and "База не изменена" in msg
+    assert open(p, "rb").read() == before
+    assert version_of(p) == 2
+    assert sorted(os.listdir(tmp_path)) == ["state.db"]  # частичная копия удалена
 
 
 @pytest.mark.parametrize("ver", [99, 1])
