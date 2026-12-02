@@ -476,3 +476,133 @@ def test_file_dicts_with_more_ids_than_sqlite_variables(conn, state):
     ids = [r[0] for r in conn.execute("SELECT id FROM files ORDER BY id DESC")]
     got = state.file_dicts(ids)
     assert [f["id"] for f in got] == ids
+
+
+
+# ---------- переименование и «Преобразовать» (итерация 3) ----------
+
+def _mk_item(conn, name, parent_id=None, kind="file", loaded=0, group_id=None, x=None, y=None):
+    root = "C:\\src"
+    rel = name
+    if parent_id is not None:
+        rel = conn.execute("SELECT rel_path FROM files WHERE id=?", (parent_id,)).fetchone()[0] + "\\" + name
+    cur = conn.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns, kind, parent_id, loaded, group_id, x, y)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (root + "\\" + rel, root, rel, name, "", 0, 1, kind, parent_id, loaded, group_id, x, y),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def _mk_dir(conn, name, **kw):
+    kw.setdefault("loaded", 1)
+    return _mk_item(conn, name, kind="dir", **kw)
+
+
+def test_rename_sets_new_name(state, add_file):
+    f = add_file("a.txt")
+    d = state.rename_item(f, "b.txt")
+    assert d["new_name"] == "b.txt" and d["name"] == "a.txt" and d["id"] == f
+
+
+def test_rename_back_clears(state, add_file):
+    f = add_file("a.txt")
+    state.rename_item(f, "b.txt")
+    assert state.rename_item(f, "a.txt")["new_name"] is None
+
+
+@pytest.mark.parametrize("bad", ["", "a/b", "x.", "x ", "con.txt", "Lpt9", "a" * 256])
+def test_rename_rejects(state, add_file, bad):
+    f = add_file("a.txt")
+    with pytest.raises(ValidationError) as e:
+        state.rename_item(f, bad)
+    assert any("а" <= ch.lower() <= "я" for ch in e.value.message)
+
+
+def test_rename_missing_item(state):
+    with pytest.raises(ValidationError):
+        state.rename_item(999, "x")
+
+
+def test_convert_basic(conn, state):
+    g = state.create_group("G")
+    d = _mk_dir(conn, "Папка", group_id=g["id"])
+    kids = [_mk_item(conn, "f1.txt", d), _mk_item(conn, "f2.txt", d), _mk_item(conn, "sub", d, kind="dir")]
+    patch = state.convert_item(d, "#ff0000")
+    ng = next(x for x in patch["upsert"]["groups"] if x["name"] == "Папка")
+    assert ng["parent_id"] == g["id"] and ng["color"] == "#ff0000" and ng["x"] == 0 and ng["y"] == 0
+    files = {f["id"]: f for f in patch["upsert"]["files"]}
+    assert all(files[k]["group_id"] == ng["id"] for k in kids)
+    assert files[d]["group_id"] is None and files[d]["x"] is None and files[d]["y"] is None
+    assert files[d]["converted_group_id"] == ng["id"]
+
+
+def test_convert_from_void_uses_xy(conn, state):
+    d = _mk_dir(conn, "V", x=120.0, y=45.0)
+    patch = state.convert_item(d)
+    ng = next(x for x in patch["upsert"]["groups"] if x["name"] == "V")
+    assert ng["parent_id"] is None and ng["x"] == 120.0 and ng["y"] == 45.0 and ng["color"] is None
+
+
+def test_convert_keeps_placed_children(conn, state):
+    h = state.create_group("H")
+    d = _mk_dir(conn, "D", x=1.0, y=2.0)
+    in_h = _mk_item(conn, "a", d, group_id=h["id"])
+    in_void = _mk_item(conn, "b", d, x=5.0, y=6.0)
+    free = _mk_item(conn, "c", d)
+    patch = state.convert_item(d)
+    ng = next(x for x in patch["upsert"]["groups"] if x["name"] == "D")
+    got = {r["id"]: (r["group_id"], r["x"], r["y"]) for r in conn.execute("SELECT id, group_id, x, y FROM files")}
+    assert got[in_h][0] == h["id"]
+    assert got[in_void] == (None, 5.0, 6.0)
+    assert got[free][0] == ng["id"]
+    assert {f["id"] for f in patch["upsert"]["files"]} == {d, free}
+
+
+def test_convert_copies_tags(conn, state):
+    t = state.create_tag("T")
+    d = _mk_dir(conn, "D", x=1.0, y=2.0)
+    state.attach_tag(t["id"], "file", [d])
+    patch = state.convert_item(d)
+    ng = next(x for x in patch["upsert"]["groups"] if x["name"] == "D")
+    assert ng["tags"] == [t["id"]]
+
+
+def test_convert_name_conflict(conn, state):
+    g = state.create_group("G")
+    state.create_group("Папка", parent_id=g["id"])
+    state.create_group("Папка (2)", parent_id=g["id"])
+    d = _mk_dir(conn, "Папка", group_id=g["id"])
+    patch = state.convert_item(d)
+    assert patch["upsert"]["groups"][0]["name"] == "Папка (3)"
+
+
+def test_convert_uses_new_name(conn, state):
+    d = _mk_dir(conn, "Old", x=1.0, y=2.0)
+    state.rename_item(d, "Новое")
+    patch = state.convert_item(d)
+    assert patch["upsert"]["groups"][0]["name"] == "Новое"
+
+
+def test_convert_requires_loaded(conn, state):
+    d = _mk_dir(conn, "D", loaded=0, x=1.0, y=2.0)
+    with pytest.raises(ValidationError) as e:
+        state.convert_item(d)
+    assert e.value.message == "Сначала раскройте папку"
+
+
+def test_convert_rejects_unplaced_and_trash(conn, state, add_file):
+    unplaced = _mk_dir(conn, "U")
+    trashed = _mk_dir(conn, "T", group_id=state.trash_group_id())
+    f = add_file("a.txt")
+    for item in (unplaced, trashed, f, 999):
+        with pytest.raises(ValidationError):
+            state.convert_item(item)
+    assert state.group_dicts("WHERE kind='user'") == []
+
+
+def test_create_group_with_color(state):
+    g = state.create_group("C", color="#abcdef")
+    assert g["color"] == "#abcdef"
+    assert state.create_group("D")["color"] is None

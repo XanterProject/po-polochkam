@@ -1373,3 +1373,72 @@ def test_create_app_on_newer_db_raises(tmp_path):
     c.close()
     with pytest.raises(db.DbVersionError):
         create_app(str(p), str(tmp_path), start_scanner=False)
+
+
+
+def _server_dir(tmp_path, name="Папка", x=10.0, y=20.0):
+    from sorter import db
+    c = db.connect(str(tmp_path / "state.db"))
+    cur = c.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns, kind, loaded, x, y)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("C:\\src\\" + name, "C:\\src", name, name, "", 0, 1, "dir", 1, x, y))
+    did = cur.lastrowid
+    c.execute(
+        "INSERT INTO files(path, source_root, rel_path, name, ext, size, mtime_ns, kind, parent_id, loaded)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("C:\\src\\" + name + "\\a.txt", "C:\\src", name + "\\a.txt", "a.txt", "txt", 1, 1, "file", did, 0))
+    c.commit()
+    c.close()
+    return did
+
+
+def test_ws_item_rename_patch(make_client, tmp_path):
+    did = _server_dir(tmp_path)
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "item.rename", "req": 1, "item_id": did, "name": "Другое"})
+            m = recv_type(ws, "patch")
+            assert [f["new_name"] for f in m["upsert"]["files"]] == ["Другое"]
+            ws.send_json({"type": "item.rename", "req": 2, "item_id": did, "name": "a/b"})
+            assert recv_type(ws, "error")["req"] == 2
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_ws_item_convert_patch(make_client, tmp_path):
+    did = _server_dir(tmp_path)
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "item.convert", "req": 1, "item_id": did, "color": "#112233"})
+            m = recv_type(ws, "patch")
+            assert m["upsert"]["groups"][0]["name"] == "Папка" and m["upsert"]["groups"][0]["color"] == "#112233"
+            assert len(m["upsert"]["files"]) == 2
+            ws.send_json({"type": "item.convert", "req": 2, "item_id": did})
+            assert recv_type(ws, "error")["req"] == 2
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_ws_group_create_with_color(make_client):
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "group.create", "req": 1, "name": "Цв", "color": "#010203"})
+            assert recv_type(ws, "patch")["upsert"]["groups"][0]["color"] == "#010203"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_debug_info_has_version(make_client):
+    from sorter import VERSION
+    with make_client() as c:
+        ws, snap = connect(c)
+        try:
+            assert snap["version"] == VERSION
+            ws.send_json({"type": "debug.info", "req": 3})
+            assert recv_type(ws, "debug")["version"] == VERSION
+        finally:
+            ws.__exit__(None, None, None)

@@ -15,7 +15,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import applier, db, scanner
+from . import VERSION, applier, db, scanner
 from . import shell as shell_module
 from .planner import build_plan, plan_token
 from .state import State, ValidationError, chunks
@@ -98,6 +98,7 @@ class Hub:
     def snapshot_msg(self) -> dict:
         snap = self.state.snapshot()
         snap["scan"] = {"running": self.scan_running, "scanned": self.scanned}
+        snap["version"] = VERSION
         return {"type": "snapshot", **snap}
 
     async def send(self, ws: WebSocket, msg: dict) -> None:
@@ -359,8 +360,13 @@ class Hub:
         s = self.state
         P = self._patch
         if t == "group.create":
-            g = s.create_group(m["name"], m.get("parent_id"), m.get("x", 0), m.get("y", 0))
+            g = s.create_group(m["name"], m.get("parent_id"), m.get("x", 0), m.get("y", 0), m.get("color"))
             return P({"groups": [g]})
+        if t == "item.rename":
+            return P({"files": [s.rename_item(m["item_id"], m["name"])]})
+        if t == "item.convert":
+            p = s.convert_item(m["item_id"], m.get("color"))
+            return P(p["upsert"])
         if t == "group.update":
             fields = {k: m[k] for k in ("name", "x", "y", "color", "collapsed", "parent_id", "w", "h") if k in m}
             return P({"groups": [s.update_group(m["id"], **fields)]})
@@ -458,7 +464,7 @@ class Hub:
             if t == "debug.info":
                 pend = None if self.applying else applier.pending_run(self.conn)
                 return await self.send(ws, {
-                    "type": "debug", "req": req, "schema_version": db.SCHEMA_VERSION,
+                    "type": "debug", "req": req, "schema_version": db.SCHEMA_VERSION, "version": VERSION,
                     "scan": {"running": self.scan_running, "scanned": self.scanned,
                              "last_finished": self.last_scan_finished},
                     "applying": self.applying,

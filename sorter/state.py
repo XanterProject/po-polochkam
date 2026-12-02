@@ -191,13 +191,15 @@ class State:
         if row["kind"] == "trash":
             raise ValidationError("В группу «!УДАЛЕНИЕ!» нельзя вкладывать подгруппы")
 
-    def create_group(self, name, parent_id=None, x=0.0, y=0.0) -> dict:
+    def create_group(self, name, parent_id=None, x=0.0, y=0.0, color=None) -> dict:
         self._check_parent(parent_id)
         self._validate_name(name, parent_id)
+        if color is not None and not isinstance(color, str):
+            raise ValidationError("Цвет должен быть строкой или пустым")
         with self.conn:
             cur = self.conn.execute(
-                "INSERT INTO groups(parent_id, name, kind, x, y) VALUES (?, ?, 'user', ?, ?)",
-                (parent_id, name, float(x), float(y)),
+                "INSERT INTO groups(parent_id, name, kind, x, y, color) VALUES (?, ?, 'user', ?, ?, ?)",
+                (parent_id, name, float(x), float(y), color),
             )
         return self._group(cur.lastrowid)
 
@@ -303,6 +305,85 @@ class State:
         with self.conn:
             self.conn.executemany("UPDATE files SET group_id=?, x=?, y=? WHERE id=?", rows)
         return self.file_dicts(file_ids)
+
+    # ---------- переименование и преобразование ----------
+
+    @staticmethod
+    def _validate_item_name(name) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValidationError("Имя не может быть пустым")
+        if len(name) > 255:
+            raise ValidationError("Имя не может быть длиннее 255 символов")
+        if _FORBIDDEN_CHARS.search(name):
+            raise ValidationError('Имя не может содержать символы \\ / : * ? " < > |')
+        if name.endswith(".") or name.endswith(" "):
+            raise ValidationError("Имя не может оканчиваться точкой или пробелом")
+        if name.split(".")[0].strip().upper() in _RESERVED:
+            raise ValidationError(f"Имя «{name}» зарезервировано Windows")
+
+    def rename_item(self, item_id, name) -> dict:
+        row = self.conn.execute("SELECT name FROM files WHERE id=?", (item_id,)).fetchone()
+        if row is None:
+            raise ValidationError("Элемент не найден")
+        self._validate_item_name(name)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE files SET new_name=? WHERE id=?", (None if name == row["name"] else name, item_id))
+        return self.file_dicts([item_id])[0]
+
+    def _free_group_name(self, name: str, parent_id) -> str:
+        """Имя, свободное среди соседей: при конфликте добавляется « (2)», « (3)»…"""
+        first = None
+        for n in range(1, 1001):
+            candidate = name if n == 1 else f"{name} ({n})"
+            try:
+                self._validate_name(candidate, parent_id)
+                return candidate
+            except ValidationError as e:
+                first = first or e
+        raise first
+
+    def convert_item(self, item_id, color=None) -> dict:
+        row = self.conn.execute(
+            "SELECT name, new_name, kind, loaded, group_id, x, y FROM files WHERE id=?", (item_id,)
+        ).fetchone()
+        if row is None:
+            raise ValidationError("Элемент не найден")
+        if row["kind"] != "dir":
+            raise ValidationError("Преобразовать можно только папку")
+        if not row["loaded"]:
+            raise ValidationError("Сначала раскройте папку")
+        parent_id = row["group_id"]
+        if parent_id is not None:
+            if self.conn.execute("SELECT kind FROM groups WHERE id=?", (parent_id,)).fetchone()["kind"] != "user":
+                raise ValidationError("Преобразовать можно только папку на поле")
+            gx, gy = 0.0, 0.0  # как «Новая подгруппа»
+        elif row["x"] is not None and row["y"] is not None:
+            gx, gy = row["x"], row["y"]
+        else:
+            raise ValidationError("Преобразовать можно только папку на поле")
+        if color is not None and not isinstance(color, str):
+            raise ValidationError("Цвет должен быть строкой или пустым")
+        name = self._free_group_name(row["new_name"] or row["name"], parent_id)
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO groups(parent_id, name, kind, x, y, color) VALUES (?, ?, 'user', ?, ?, ?)",
+                (parent_id, name, float(gx), float(gy), color),
+            )
+            gid = cur.lastrowid
+            self.conn.execute(
+                "INSERT INTO group_tags(group_id, tag_id) SELECT ?, tag_id FROM file_tags WHERE file_id=?",
+                (gid, item_id),
+            )
+            kids = [
+                r["id"] for r in self.conn.execute(
+                    "SELECT id FROM files WHERE parent_id=? AND group_id IS NULL AND (x IS NULL OR y IS NULL) "
+                    "ORDER BY id", (item_id,))
+            ]
+            self.conn.executemany("UPDATE files SET group_id=?, x=NULL, y=NULL WHERE id=?", [(gid, k) for k in kids])
+            self.conn.execute(
+                "UPDATE files SET group_id=NULL, x=NULL, y=NULL, converted_group_id=? WHERE id=?", (gid, item_id))
+        return {"upsert": {"groups": [self._group(gid)], "files": self.file_dicts([item_id] + kids)}}
 
     # ---------- теги ----------
 
