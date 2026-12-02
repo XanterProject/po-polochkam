@@ -1,9 +1,13 @@
 // Клиентское состояние: snapshot/patch и селекторы.
+import { displayName } from "./names.js";
+
 const AUTO_COLLAPSE = 50;
 const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
 const byName = (a, b) => collator.compare(a.name, b.name);
+// элементы (файлы и папки) — по отображаемому имени
+const byItemName = (a, b) => collator.compare(displayName(a), displayName(b));
 // папки раньше файлов, внутри — по имени
-const byTree = (a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || byName(a, b);
+const byTree = (a, b) => (a.kind === "dir" ? 0 : 1) - (b.kind === "dir" ? 0 : 1) || byItemName(a, b);
 // ключ источника: как scanner._key (без регистра, слэши и хвост нормализованы)
 export const rootKey = (p) => (p || "").replace(/\//g, "\\").replace(/(?<=.)\\+$/, "").toLowerCase();
 const isPlacedSelf = (f) => (f.group_id ?? null) !== null || (f.x != null && f.y != null);
@@ -59,14 +63,14 @@ export function createStore() {
       linksByContainer.get(l.container_group_id).push(l);
     }
     const targetName = (l) => (maps.groups.get(l.target_group_id) || { name: "" }).name;
-    for (const arr of filesByGroup.values()) arr.sort(byName);
+    for (const arr of filesByGroup.values()) arr.sort(byItemName);
     for (const arr of byParent.values()) arr.sort(byTree);
     for (const arr of topBySource.values()) arr.sort(byTree);
     for (const arr of childrenByParent.values()) arr.sort(byName);
     for (const arr of linksByContainer.values()) arr.sort((a, b) => collator.compare(targetName(a), targetName(b)));
     return (cache = {
       filesByGroup, childrenByParent, usage, linksByContainer, byParent, topBySource, voidItems,
-      totals: new Map(), placed: new Map(), visible: null,
+      totals: new Map(), placed: new Map(), visible: null, convHidden: new Map(),
     });
   };
   const fill = (m, arr) => {
@@ -156,6 +160,15 @@ export function createStore() {
       };
       return walk(id, 0);
     },
+    // Преобразованная в группу папка не возвращается в дерево, пока в ней нет нераспределённых элементов.
+    isConvertedHidden(id) {
+      const c = idx();
+      if (c.convHidden.has(id)) return c.convHidden.get(id);
+      const f = maps.files.get(id);
+      const r = !!f && f.converted_group_id != null && !(c.byParent.get(id) || []).some((k) => !isPlacedSelf(k));
+      c.convHidden.set(id, r);
+      return r;
+    },
     // Все нераспределённые элементы на прочитанных уровнях — в порядке дерева, без
     // сортировки (кэшируется до изменения данных). По имени их сортирует опрос (queueIds).
     unsortedVisible() {
@@ -165,7 +178,7 @@ export function createStore() {
       const list = [];
       const walk = (arr) => {
         for (const f of arr) {
-          if (isPlacedSelf(f)) continue;
+          if (isPlacedSelf(f) || this.isConvertedHidden(f.id)) continue;
           list.push(f);
           if (f.kind === "dir" && f.loaded) walk(c.byParent.get(f.id) || []);
         }

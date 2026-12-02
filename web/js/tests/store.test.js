@@ -199,3 +199,28 @@ test("voidItems: no group, x and y set", () => {
   s.applyPatch({ upsert: { files: [file(1, "a", null, { x: 0, y: 0 })] } });
   assertEq(s.voidItems().map((f) => f.id).sort(), [1, 2]);
 });
+
+test("display names: group files and tree children sort by new_name ?? name", () => {
+  const s = createStore();
+  s.applySnapshot(treeSnap([
+    item(1, "б.txt", null, { group_id: 9 }), item(2, "в.txt", null, { group_id: 9, new_name: "а.txt" }),
+    item(3, "я.txt"), item(4, "ю.txt", null, { new_name: "аа.txt" }),
+  ]));
+  assertEq(s.groupFiles(9).map((f) => f.id), [2, 1]);
+  assertEq(s.children(null, SRC).map((f) => f.id), [2, 4, 1, 3]); // «а», «аа», «б», «я»
+});
+
+test("converted folder: hidden from unsortedVisible unless it has unplaced children", () => {
+  const s = createStore();
+  s.applySnapshot(treeSnap([
+    dir(1, "Преобразована", null, { loaded: true, converted_group_id: 5 }), item(2, "в-группе", 1, { group_id: 5 }),
+    dir(3, "Обычная", null, { loaded: true }),
+  ]));
+  assertEq(s.isConvertedHidden(1), true);
+  assertEq(s.isConvertedHidden(3), false);
+  assertEq(s.unsortedVisible().map((f) => f.id), [3]);
+  // в ней появился новый нераспределённый элемент — снова видна как обычная папка
+  s.applyPatch({ upsert: { files: [item(4, "новый", 1)] } });
+  assertEq(s.isConvertedHidden(1), false);
+  assertEq(s.unsortedVisible().map((f) => f.id).sort(), [1, 3, 4]);
+});

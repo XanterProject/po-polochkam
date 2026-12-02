@@ -2,6 +2,7 @@
 import { openCustom } from "./modal.js";
 import { showToast } from "./toast.js";
 import { formatCount, plural } from "./apply.js";
+import { displayName, isRenamed } from "./names.js";
 
 const UNITS = ["КБ", "МБ", "ГБ", "ТБ"];
 const nf1 = new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -75,10 +76,15 @@ export function createProps({ store, conn, overlayRoot = document.getElementById
       return false;
     }
     const isDir = st.kind === "dir";
+    // имя — отображаемое (новое, если элемент переименован; на диске оно появится при «Применить»)
+    const item = store.file(fileId);
+    const renamed = !!item && isRenamed(item);
+    const shownName = renamed ? displayName(item) + " ✎" : st.name;
     let onClose = () => {};
     const done = openCustom((dialog, finish) => {
       dialog.classList.add("props");
-      dialog.appendChild(el("div", "props-title", st.name));
+      const title = dialog.appendChild(el("div", "props-title", shownName));
+      if (renamed) title.title = st.name; // исходное имя
       const grid = el("div", "props-grid");
       const row = (label, valueNode, cls) => {
         grid.appendChild(el("div", "props-label", label));
@@ -87,7 +93,11 @@ export function createProps({ store, conn, overlayRoot = document.getElementById
         grid.appendChild(v);
         return v;
       };
-      row("Имя", st.name, "props-name");
+      const nameEl = row("Имя", shownName, "props-name");
+      if (renamed) {
+        nameEl.title = st.name;
+        row("Исходное имя", st.name, "props-orig-name");
+      }
       const pathEl = row("Путь", st.path, "props-path"); // текст выделяется мышью
       pathEl.tabIndex = 0;
       row("Тип", typeText(st), "props-type");

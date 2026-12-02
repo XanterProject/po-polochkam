@@ -187,7 +187,8 @@ def test_file_menu_sidebar_digits_and_clicks(page):
         _right_click(cdp, *_row(cdp))
         _menu(cdp)
         assert cdp.eval(ITEMS_JS) == [
-            "Открыть файл1", "Открыть путь2", "Свойства3", "Сбросить в нераспределённое4", "Удалить5", "Копировать путь6"]
+            "Открыть файл1", "Открыть путь2", "Свойства3", "Сбросить в нераспределённое4", "Удалить5", "Переименовать6",
+            "Копировать путь7"]
         _key(cdp, digit)
         _w(cdp, NO_MENU)
     # «Свойства» теперь окно в браузере (файлы демо-данных на диске не существуют — вместо окна тост);
@@ -223,7 +224,7 @@ def test_file_menu_sidebar_digits_and_clicks(page):
     # копировать путь
     _right_click(cdp, *_row(cdp))
     _menu(cdp)
-    _key(cdp, "6")
+    _key(cdp, "7")
     _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent === 'Скопировано')", "тост «Скопировано»")
     assert not cdp.errors, cdp.errors
 
@@ -245,7 +246,7 @@ def test_trash_unassign_and_multiselect(page):
     _right_click(cdp, *_row(cdp, 1))  # строка входит в выделение -> выделение сохраняется
     _menu(cdp)
     assert cdp.eval("window.__app.selection.size()") == 3
-    assert cdp.eval(DISABLED_JS) == [True, True, True, False, False, False]
+    assert cdp.eval(DISABLED_JS) == [True, True, True, False, False, True, False]
     calls = len(cdp.shell.calls)
     _key(cdp, "1")  # неактивный пункт цифрой не запускается
     assert cdp.eval("document.querySelectorAll('.ctx-menu').length") == 1

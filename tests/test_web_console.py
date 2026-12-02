@@ -104,7 +104,7 @@ def test_no_file_url_in_console_on_main_actions(env, cdp_page):
     # контекстное меню, «Копировать путь», «Свойства» (выделить путь и потянуть его)
     _right_click(cdp, *_row_pt(cdp, "root.txt"))
     assert _wait(cdp, "!!document.querySelector('.ctx-menu, .menu')", 50)
-    _key(cdp, "6")
+    _key(cdp, "7")
     assert _wait(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent === 'Скопировано')", 50)
     _right_click(cdp, *_row_pt(cdp, "root.txt"))
     _key(cdp, "3")

@@ -270,3 +270,22 @@ test("voidindex: cards straddling bucket edges are found; topmost wins", () => {
   const cl = ix.clusters({ x: -1e6, y: -1e6, w: 2e6, h: 2e6 });
   assertEq(cl.map((c) => c.n).reduce((a, b) => a + b, 0), 4);
 });
+
+test("card shows the display name with ✎ for a renamed item; title is the original name", () => {
+  const t = setup({ groups: [group(1, "G")], files: [{ ...file(1, "старое.txt", 1), new_name: "новое.txt" }, file(2, "b.txt", 1)] });
+  try {
+    t.canvas.flush();
+    const card = (id) => t.el.querySelector(`.card-file[data-id="${id}"]`);
+    assertEq(card(1).querySelector(".card-name").textContent, "новое.txt");
+    assertEq(card(1).querySelector(".rename-mark").hidden, false);
+    assertEq(card(1).querySelector(".rename-mark").textContent, "✎");
+    assertEq(card(1).title, "старое.txt");
+    assertEq(card(2).querySelector(".rename-mark").hidden, true);
+    t.store.applyPatch({ upsert: { files: [{ ...file(1, "старое.txt", 1), new_name: null }] } });
+    t.canvas.flush();
+    assertEq(card(1).querySelector(".card-name").textContent, "старое.txt");
+    assertEq(card(1).querySelector(".rename-mark").hidden, true);
+  } finally {
+    t.done();
+  }
+});

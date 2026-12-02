@@ -11,31 +11,46 @@ const summary = (items) => items.map((i) => `${i.hotkey}:${i.label}${i.disabled 
 test("file menu: digits and labels", () => {
   const items = menuFor("file", { id: 1 }, store(), { count: 1 });
   assertEq(summary(items), [
-    "1:Открыть файл", "2:Открыть путь", "3:Свойства", "4:Сбросить в нераспределённое", "5:Удалить", "6:Копировать путь",
+    "1:Открыть файл", "2:Открыть путь", "3:Свойства", "4:Сбросить в нераспределённое", "5:Удалить", "6:Переименовать",
+    "7:Копировать путь",
   ]);
+  assertEq(items[5].id, "renameItem");
 });
 
-test("multi-file menu: only 4, 5, 6 active", () => {
+test("multi-file menu: only 4, 5, 7 active (rename needs one item)", () => {
   const items = menuFor("file", { id: 1 }, store(), { count: 3 });
-  assertEq(items.map((i) => !!i.disabled), [true, true, true, false, false, false]);
+  assertEq(items.map((i) => !!i.disabled), [true, true, true, false, false, true, false]);
 });
 
 test("dir menu: tree-visible folder has «Показать в дереве», digits follow the list", () => {
   const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: true });
   assertEq(summary(items), [
-    "1:Показать в дереве", "2:Свойства", "3:Сбросить в нераспределённое", "4:Удалить (в !УДАЛЕНИЕ!)", "5:Копировать путь",
+    "1:Показать в дереве", "2:Свойства", "3:Сбросить в нераспределённое", "4:Удалить (в !УДАЛЕНИЕ!)", "5:Переименовать",
+    "6:Копировать путь",
   ]);
-  assertEq(items.map((i) => i.id), ["showInTree", "properties", "unassign", "trash", "copyPath"]);
+  assertEq(items.map((i) => i.id), ["showInTree", "properties", "unassign", "trash", "renameItem", "copyPath"]);
 });
 
 test("dir menu: folder in a group or in the void has no «Показать в дереве»; digits renumber", () => {
   const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, treeVisible: false });
-  assertEq(summary(items), ["1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Копировать путь"]);
+  assertEq(summary(items), [
+    "1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Переименовать", "5:Копировать путь"]);
+});
+
+test("dir menu: «Преобразовать в группу» only with ctx.canConvert, before «Копировать путь»", () => {
+  const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 1, canConvert: true });
+  assertEq(summary(items), [
+    "1:Свойства", "2:Сбросить в нераспределённое", "3:Удалить (в !УДАЛЕНИЕ!)", "4:Переименовать",
+    "5:Преобразовать в группу", "6:Копировать путь"]);
+  assertEq(items[4].id, "convert");
+  const calls = [];
+  menuFor("dir", { id: 2 }, store(), { count: 1, canConvert: true, act: (n, e) => calls.push([n, e.id]) })[4].action();
+  assertEq(calls, [["convert", 2]]);
 });
 
 test("dir menu: multi-selection disables tree and properties like the file menu", () => {
   const items = menuFor("dir", { id: 1, kind: "dir" }, store(), { count: 3, treeVisible: true });
-  assertEq(items.map((i) => !!i.disabled), [true, true, false, false, false]);
+  assertEq(items.map((i) => !!i.disabled), [true, true, false, false, true, false]);
   const calls = [];
   const f = menuFor("dir", { id: 4 }, store(), { count: 1, treeVisible: true, act: (n, e) => calls.push([n, e.id]) });
   f[0].action();
@@ -66,7 +81,8 @@ test("item actions call ctx.act with item id and entity", () => {
   const items = menuFor("file", f, store(), { count: 1, act: (name, ent) => calls.push([name, ent.id]) });
   items[0].action();
   items[5].action();
-  assertEq(calls, [["openFile", 7], ["copyPath", 7]]);
+  items[6].action();
+  assertEq(calls, [["openFile", 7], ["renameItem", 7], ["copyPath", 7]]);
 });
 
 const key = (k) => document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
@@ -131,6 +147,15 @@ test("modal.confirm resolves true on Enter, false on Esc, text keeps line breaks
   assertEq(await p, false);
   await sleep(300);
   assertEq(document.querySelectorAll(".modal").length, 0);
+});
+
+test("modal.prompt: select option preselects a range", async () => {
+  const p = modal.prompt("Имя:", "a.b.txt", { select: [0, 3] });
+  await sleep(20);
+  const input = last(".modal-input");
+  assertEq([input.selectionStart, input.selectionEnd], [0, 3]);
+  key("Escape");
+  assertEq(await p, null);
 });
 
 test("modal.prompt resolves typed value or null", async () => {

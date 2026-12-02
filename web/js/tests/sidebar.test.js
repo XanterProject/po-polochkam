@@ -223,3 +223,37 @@ test("thousands of rows are virtualised", async () => {
   assertEq(t.q(".unsorted-counter").textContent, "3000 элементов");
   t.done();
 });
+
+test("renamed item: tree shows new name with ✎ (title = original), search uses the new name", async () => {
+  const t = setup([pdf(1, "old.pdf", null, { new_name: "новое.pdf" }), pdf(2, "b.pdf")]);
+  assertEq(t.names(), [SRC, "новое.pdf", "b.pdf"]); // ru: кириллица раньше латиницы
+  const mark = t.rowByName("новое.pdf").querySelector(".rename-mark");
+  assertEq(mark.hidden, false);
+  assertEq(mark.textContent, "✎");
+  assertEq(mark.title, "old.pdf");
+  assertEq(t.rowByName("b.pdf").querySelector(".rename-mark").hidden, true);
+  const s = t.q(".unsorted-search");
+  s.value = "нов";
+  s.dispatchEvent(new Event("input"));
+  await frames();
+  assertEq(t.names(), [SRC, "новое.pdf"]);
+  // переименование сброшено — знак уходит
+  s.value = "";
+  s.dispatchEvent(new Event("input"));
+  t.store.applyPatch({ upsert: { files: [pdf(1, "old.pdf", null, { new_name: null })] } });
+  await frames();
+  assertEq(t.rowByName("old.pdf").querySelector(".rename-mark").hidden, true);
+  t.done();
+});
+
+test("converted folder is hidden in the tree until it gets an unplaced child", async () => {
+  const t = setup([
+    dir(1, "Преобразована", null, { loaded: true, converted_group_id: 5 }), pdf(2, "a.pdf", 1, { group_id: 5 }),
+    dir(3, "Обычная"),
+  ]);
+  assertEq(t.names(), [SRC, "Обычная"]);
+  t.store.applyPatch({ upsert: { files: [pdf(4, "новый.pdf", 1)] } });
+  await frames();
+  assertEq(t.names(), [SRC, "Обычная", "Преобразована"]);
+  t.done();
+});

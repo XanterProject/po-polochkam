@@ -86,3 +86,14 @@ test("quizmatch itemTitle: folder gets the folder mark", () => {
   assertEq(itemTitle({ name: "Папка", kind: "dir" }), "📁 Папка");
   assertEq(itemTitle({ name: "a.pdf", kind: "file" }), "a.pdf");
 });
+
+test("quizmatch: queue and title use the display name; renamed gets ✎", () => {
+  const items = [
+    { id: 1, name: "б.txt", new_name: null, kind: "file" },
+    { id: 2, name: "я.txt", new_name: "а.txt", kind: "file" },
+  ];
+  assertEq(queueIds(items), [2, 1]);
+  assertEq(itemTitle(items[1]), "а.txt ✎");
+  assertEq(itemTitle({ name: "П", new_name: "Новая", kind: "dir" }), "📁 Новая ✎");
+  assertEq(itemTitle(items[0]), "б.txt");
+});

@@ -75,6 +75,20 @@ export function bindEscape(sel, doc = document) {
   });
 }
 
+// F2 — переименовать единственный выделенный элемент. Не срабатывает в полях ввода,
+// при открытом окне или меню (busy) и при выделении из нескольких элементов.
+const defaultBusy = () => !!document.querySelector(".modal-backdrop.open, .ctx-menu");
+export function bindF2(sel, onRename, doc = document, busy = defaultBusy) {
+  doc.addEventListener("keydown", (e) => {
+    if (e.key !== "F2" || sel.size() !== 1) return;
+    const t = e.target;
+    if (t && t.matches && t.matches("input, select, textarea, [contenteditable]")) return;
+    if (busy()) return;
+    e.preventDefault();
+    onRename(sel.ids()[0]);
+  });
+}
+
 // Shift+перетаскивание по пустому месту полотна. Ctrl — добавить к текущему выделению.
 // Берутся только карточки, которые сейчас в DOM (видимые); в LOD карточек нет.
 export function attachRubberBand({ el, canvas, camera, selection, doc = document }) {

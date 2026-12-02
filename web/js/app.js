@@ -2,7 +2,7 @@ import { connect } from "./ws.js";
 import { createStore } from "./store.js";
 import { createCamera } from "./camera.js";
 import { createCanvas } from "./canvas.js";
-import { createSelection, attachRubberBand, bindEscape } from "./selection.js";
+import { createSelection, attachRubberBand, bindEscape, bindF2 } from "./selection.js";
 import { createSidebar } from "./sidebar.js";
 import { createDnd } from "./dnd.js";
 import { attachContextMenus } from "./menu.js";
@@ -60,12 +60,18 @@ const dnd = createDnd({
   tagsEl: document.getElementById("tagsbar"),
   overlayRoot: document.getElementById("overlay-root"),
   listIds: sidebar.ids,
+  // Заглушка до настроек (Task 6: prefs.get().autoConvert). Флаг window.__sorterTest — только для тестов.
+  autoConvert: () => !!(window.__sorterTest && window.__sorterTest.autoConvert),
 });
-attachContextMenus({
+const menus = attachContextMenus({
   store, conn, selection, canvas, dnd, props, sidebar,
   canvasEl: document.getElementById("canvas"),
   listEl: document.getElementById("unsorted-list"),
   overlayRoot: document.getElementById("overlay-root"),
+});
+bindF2(selection, (id) => {
+  const f = store.file(id);
+  if (f) menus.actions.renameItem(f);
 });
 createTagsBar({ el: document.getElementById("tagsbar"), store, conn, overlayRoot: document.getElementById("overlay-root") });
 attachChipDetach({ canvasEl: document.getElementById("canvas"), conn, overlayRoot: document.getElementById("overlay-root") });

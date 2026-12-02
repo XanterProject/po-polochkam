@@ -1,11 +1,14 @@
 // Контекстные меню: openMenu (цифры 1–9, Esc, стрелки), menuFor (чистая), attachContextMenus (обвязка).
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
+import { displayName, stemRange } from "./names.js";
+import { convertFolder } from "./convert.js";
 
 const rootEl = () => document.getElementById("overlay-root") || document.body;
 
 // ---------- чистая часть ----------
-// ctx: {count — размер выделения для файла, act(name, entity) — вызывается действием пункта}
+// ctx: {count — размер выделения для файла, treeVisible — папка видна в дереве,
+//       canConvert — папка на поле (user-группа или пустота), одна; act(name, entity) — вызывается действием пункта}
 export function menuFor(kind, entity, store, ctx = {}) {
   const act = (name) => () => ctx.act && ctx.act(name, entity);
   const item = (hotkey, label, name, disabled = false) => ({ hotkey, label, id: name, action: act(name), disabled });
@@ -18,8 +21,10 @@ export function menuFor(kind, entity, store, ctx = {}) {
       ["Свойства", "properties", multi],
       ["Сбросить в нераспределённое", "unassign", false],
       ["Удалить (в !УДАЛЕНИЕ!)", "trash", false],
-      ["Копировать путь", "copyPath", false],
+      ["Переименовать", "renameItem", multi],
     );
+    if (ctx.canConvert && !multi) rows.push(["Преобразовать в группу", "convert", false]);
+    rows.push(["Копировать путь", "copyPath", false]);
     return rows.map(([label, name, off], i) => item(i + 1, label, name, off));
   }
   if (kind === "file") {
@@ -30,7 +35,8 @@ export function menuFor(kind, entity, store, ctx = {}) {
       item(3, "Свойства", "properties", multi),
       item(4, "Сбросить в нераспределённое", "unassign"),
       item(5, "Удалить", "trash"),
-      item(6, "Копировать путь", "copyPath"),
+      item(6, "Переименовать", "renameItem", multi),
+      item(7, "Копировать путь", "copyPath"),
     ];
   }
   if (kind === "group") {
@@ -205,6 +211,16 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
       if (t) dnd.assignFiles(ids, t.id, "files.trash");
       else send("files.trash", { file_ids: ids });
     },
+    // Новое имя хранится в базе и применяется при «Применить»; у файла предвыделено имя без расширения.
+    async renameItem(f) {
+      const cur = displayName(f);
+      const name = await modal.prompt("Новое имя:", cur, { select: stemRange(cur, f.kind === "dir") });
+      if (name === null || !name.trim() || name.trim() === cur) return;
+      send("item.rename", { item_id: f.id, name: name.trim() });
+    },
+    // Необратимо: папка становится группой со своими файлами и в дерево не возвращается.
+    // Цвет новой группы — Task 6 (newGroupColor); пока без цвета.
+    convert: (f) => convertFolder({ store, conn, id: f.id, color: null, toast: (t) => toast(t) }),
     copyPath: (_f, ids) => copy(ids.map((id) => (store.file(id) || {}).path).filter(Boolean).join("\n")),
     async newSubgroup(g) {
       const name = await modal.prompt("Название подгруппы:", "");
@@ -244,29 +260,40 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
     deleteLink: (l) => send("link.delete", { id: l.id }),
   };
 
-  function show(e, kind, entity, ids) {
+  // Папка лежит на поле сама: в пользовательской группе или в пустоте.
+  function onField(f) {
+    if ((f.group_id ?? null) !== null) {
+      const g = store.group(f.group_id);
+      return !!g && g.kind === "user";
+    }
+    return f.x != null && f.y != null;
+  }
+
+  function show(e, kind, entity, ids, where) {
+    const count = ids ? ids.length : 1;
     const items = menuFor(kind, entity, store, {
-      count: ids ? ids.length : 1,
+      count,
       treeVisible: kind === "dir" && !store.isPlaced(entity.id),
+      canConvert: kind === "dir" && where === "canvas" && count === 1 && onField(entity),
       act: (name, ent) => actions[name](ent, ids),
     });
     openMenu({ x: e.clientX, y: e.clientY }, items);
   }
 
-  function fileMenu(e, id) {
+  function fileMenu(e, id, where) {
     const f = store.file(id);
     if (!f) return;
     if (!selection.has(id)) {
       selection.set([id]);
       selection.setAnchor(id);
     }
-    show(e, f.kind === "dir" ? "dir" : "file", f, selection.ids().filter((i) => store.file(i)));
+    show(e, f.kind === "dir" ? "dir" : "file", f, selection.ids().filter((i) => store.file(i)), where);
   }
 
   canvasEl.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     const t = e.target.closest ? e.target.closest(".card, .group") : null;
-    if (t && t.classList.contains("card-file")) return fileMenu(e, +t.dataset.id);
+    if (t && t.classList.contains("card-file")) return fileMenu(e, +t.dataset.id, "canvas");
     if (t && t.classList.contains("card-link")) {
       const l = store.links().find((x) => x.id === +t.dataset.id);
       return l && show(e, "link", l);
@@ -283,7 +310,7 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
   listEl.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     const row = e.target.closest && e.target.closest(".vl-row");
-    if (row && row.dataset.id) fileMenu(e, +row.dataset.id);
+    if (row && row.dataset.id) fileMenu(e, +row.dataset.id, "tree");
   });
 
   return { actions };

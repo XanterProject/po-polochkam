@@ -1,5 +1,6 @@
 // Чистая логика режима опроса: автодополнение тегов и выбор папки по введённому тегу.
 import { buildGroupPaths } from "./modal.js";
+import { displayName, isRenamed } from "./names.js";
 
 const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
 const norm = (s) => String(s ?? "").trim().toLowerCase();
@@ -46,10 +47,10 @@ export function middleEllipsis(text, fits) {
   return cut(lo);
 }
 
-// Очередь опроса: id элементов по алфавиту (ru, числа по значению); папки тоже. Вход не меняется.
+// Очередь опроса: id элементов по алфавиту отображаемых имён (ru, числа по значению); папки тоже. Вход не меняется.
 export function queueIds(items) {
-  return items.slice().sort((a, b) => collator.compare(a.name, b.name)).map((f) => f.id);
+  return items.slice().sort((a, b) => collator.compare(displayName(a), displayName(b))).map((f) => f.id);
 }
 
-// Заголовок карточки: у папки впереди «📁».
-export const itemTitle = (f) => (f.kind === "dir" ? "📁 " : "") + f.name;
+// Заголовок карточки: у папки впереди «📁», у переименованного в конце «✎».
+export const itemTitle = (f) => (f.kind === "dir" ? "📁 " : "") + displayName(f) + (isRenamed(f) ? " ✎" : "");

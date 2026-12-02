@@ -153,6 +153,9 @@ button:hover { border-color: var(--accent); }
   font-size: 12px; white-space: nowrap; overflow: hidden; z-index: 50;
 }
 .card-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* знак переименования (новое имя применится при «Применить»), подсказка — исходное имя */
+.rename-mark { flex: none; color: var(--accent); font-size: 11px; cursor: help; }
+.rename-mark[hidden] { display: none; }
 .ext-badge {
   flex: none; font-size: 10px; padding: 0 4px; border-radius: 3px;
   background: var(--border); color: var(--muted);

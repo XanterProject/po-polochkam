@@ -128,7 +128,8 @@ def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
     _right_click(cdp, *_row(cdp, "Папка"))
     _menu(cdp)
     assert cdp.eval(ITEMS_JS) == [
-        "Показать в дереве1", "Свойства2", "Сбросить в нераспределённое3", "Удалить (в !УДАЛЕНИЕ!)4", "Копировать путь5"]
+        "Показать в дереве1", "Свойства2", "Сбросить в нераспределённое3", "Удалить (в !УДАЛЕНИЕ!)4", "Переименовать5",
+        "Копировать путь6"]
     _key(cdp, "2")
     _modal(cdp, ".modal.props")
     assert cdp.eval("document.querySelector('.props-type').textContent") == "Папка"
@@ -149,7 +150,8 @@ def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
     _right_click(cdp, *_card_pt(cdp, folder))
     _menu(cdp)
     assert cdp.eval(ITEMS_JS) == [
-        "Свойства1", "Сбросить в нераспределённое2", "Удалить (в !УДАЛЕНИЕ!)3", "Копировать путь4"]
+        "Свойства1", "Сбросить в нераспределённое2", "Удалить (в !УДАЛЕНИЕ!)3", "Переименовать4",
+        "Преобразовать в группу5", "Копировать путь6"]
     _key(cdp, "2")  # сбросить в нераспределённое
     _w(cdp, f"window.__app.store.file({folder}).group_id === null", "папка сброшена")
     assert not cdp.errors, cdp.errors

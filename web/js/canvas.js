@@ -5,6 +5,7 @@ import { buildVoidIndex } from "./voidindex.js";
 import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { fillChips } from "./tagsbar.js";
+import { displayName, isRenamed } from "./names.js";
 
 export const LOD_ZOOM = 0.35;
 const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
@@ -112,7 +113,7 @@ export function createCanvas(el, store, camera, conn) {
     } else if (kind === "file") {
       n.className = "card card-file";
       n.innerHTML = '<span class="card-icon" aria-hidden="true">📁</span><span class="card-name"></span>' +
-        '<span class="tags-slot"></span><span class="ext-badge"></span>';
+        '<span class="rename-mark" hidden>✎</span><span class="tags-slot"></span><span class="ext-badge"></span>';
     } else if (kind === "cluster") {
       n.className = "void-cluster";
     } else {
@@ -165,15 +166,18 @@ export function createCanvas(el, store, camera, conn) {
     n.classList.toggle("selected", !!(api.isSelected && api.isSelected(f.id)));
     const tags = store.fileTags(f.id);
     const dir = f.kind === "dir";
-    const sig = [f.name, f.ext, dir, !!b.void, tags.map((t) => t.id + ":" + t.name).join(",")].join("|");
+    const sig = [f.name, f.new_name, f.ext, dir, !!b.void, tags.map((t) => t.id + ":" + t.name).join(",")].join("|");
     if (n._sig === sig) return;
     n._sig = sig;
     n.dataset.id = f.id;
-    n.title = f.name;
+    n.title = f.name; // у переименованного — исходное имя
     n.classList.toggle("card-dir", dir);
     n.classList.toggle("void", !!b.void);
     n.querySelector(".card-icon").hidden = !dir;
-    n.querySelector(".card-name").textContent = f.name;
+    n.querySelector(".card-name").textContent = displayName(f);
+    const mark = n.querySelector(".rename-mark");
+    mark.hidden = !isRenamed(f);
+    mark.title = isRenamed(f) ? f.name : "";
     const badge = n.querySelector(".ext-badge");
     badge.textContent = dir ? "" : extBadge(f.ext);
     badge.hidden = dir || !f.ext;

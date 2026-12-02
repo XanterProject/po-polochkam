@@ -128,8 +128,8 @@ export function confirm(text, { danger = false, okLabel = danger ? "Подтве
   }, false);
 }
 
-// -> Promise<string|null> (null — отмена)
-export function prompt(text, value = "") {
+// -> Promise<string|null> (null — отмена). select: [start, end] — что выделить в поле (по умолчанию всё).
+export function prompt(text, value = "", { select = null } = {}) {
   return openModal((dialog, finish) => {
     textBlock(dialog, text);
     const input = document.createElement("input");
@@ -140,7 +140,14 @@ export function prompt(text, value = "") {
     dialog.appendChild(input);
     const { ok } = buttons(dialog, finish, { okLabel: "OK", cancelValue: null });
     ok.addEventListener("click", () => finish(input.value));
-    setTimeout(() => input.select && input.select(), 0);
+    const pick = () => {
+      if (select) input.setSelectionRange(select[0], select[1]);
+      else if (input.select) input.select();
+    };
+    // выделение — сразу при фокусе (окно ставит его синхронно) и ещё раз после кадра на случай,
+    // если браузер переставит курсор в конец
+    input.addEventListener("focus", pick, { once: true });
+    setTimeout(pick, 0);
     return { ok: () => finish(input.value), focus: input };
   }, null);
 }

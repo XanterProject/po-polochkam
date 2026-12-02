@@ -3,6 +3,7 @@ import { handleClick } from "./selection.js";
 import { filesWord, itemsWord } from "./sidebar.js";
 import { showToast } from "./toast.js";
 import { CARD_W, CARD_H } from "./layout.js";
+import { convertFolder } from "./convert.js";
 
 const THRESHOLD = 4;
 const FLIGHT_MS = 220;
@@ -38,7 +39,11 @@ export function rollbackFiles(prev, gid, getFile, pos = null) {
 
 const inRect = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 
-export function createDnd({ store, conn, selection, canvas, camera, canvasEl, listEl, sidebarEl, tagsEl, overlayRoot, listIds }) {
+// autoConvert: () => boolean — после переноса папки на поле (user-группа или пустота) преобразовать её в группу.
+export function createDnd({
+  store, conn, selection, canvas, camera, canvasEl, listEl, sidebarEl, tagsEl, overlayRoot, listIds,
+  autoConvert = () => false,
+}) {
   let press = null;
   let drag = null;
   let hoverNode = null;
@@ -147,7 +152,7 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
       if (target.type === "group") dropLink(link, target, from, clone);
     } else if (target.type === "void") {
       const p = camera.screenToWorld({ x: target.pt.x - grab.x, y: target.pt.y - grab.y });
-      assignFiles(ids, null, "files.assign", { x: Math.round(p.x), y: Math.round(p.y) });
+      autoAfter(startAssign(ids, null, "files.assign", { x: Math.round(p.x), y: Math.round(p.y) }));
     } else drop(ids, target, from, clone);
   }
 
@@ -194,25 +199,43 @@ export function createDnd({ store, conn, selection, canvas, camera, canvasEl, li
 
   // Оптимистично: сразу в store, на ошибке — откат и уведомление. type: files.assign | files.trash.
   // pos {x,y} при gid null — положить в пустоту полотна (иначе в панель).
-  function assignFiles(ids, gid, type = "files.assign", pos = null) {
+  // -> null (переносить нечего) или {ids, gid, pos, done: Promise<boolean>} (true — сервер подтвердил).
+  function startAssign(ids, gid, type = "files.assign", pos = null) {
     const moved = (f) => (f.group_id ?? null) !== gid || (gid === null && (pos !== null || f.x != null));
     const prev = ids.map((id) => store.file(id)).filter((f) => f && moved(f));
-    if (!prev.length) return false;
+    if (!prev.length) return null;
     store.applyPatch({ upsert: { files: placeFiles(prev, gid, pos) } });
     const file_ids = prev.map((f) => f.id);
     const payload = type === "files.trash" ? { file_ids } : pos ? { file_ids, group_id: null, x: pos.x, y: pos.y } : { file_ids, group_id: gid };
-    conn.send(type, payload).catch((err) => {
+    const done = conn.send(type, payload).then(() => true, (err) => {
       const back = rollbackFiles(prev, gid, (id) => store.file(id), pos);
       if (back.length) store.applyPatch({ upsert: { files: back } });
       showToast("Не удалось перенести файлы: " + err.message, overlayRoot);
+      return false;
     });
-    return true;
+    return { ids: file_ids, gid, pos, done };
+  }
+  const assignFiles = (ids, gid, type, pos) => startAssign(ids, gid, type, pos) !== null;
+
+  // Автопреобразование: только перенос мышью на поле (user-группа или пустота), не в «!УДАЛЕНИЕ!»,
+  // не в панель и не из опроса. Папки — по одной, последовательно.
+  async function autoAfter(op) {
+    if (!op || !autoConvert()) return;
+    const g = op.gid !== null ? store.group(op.gid) : null;
+    if (op.gid !== null ? !g || g.kind !== "user" : !op.pos) return;
+    const dirs = op.ids.filter((id) => (store.file(id) || {}).kind === "dir");
+    if (!dirs.length || !(await op.done)) return;
+    for (const id of dirs) {
+      await convertFolder({ store, conn, id, color: null, toast: (t) => showToast(t, overlayRoot) });
+    }
   }
 
   function drop(ids, target, from, clone) {
     const gid = target.type === "group" ? target.id : null;
     const to = targetPoint(target);
-    if (assignFiles(ids, gid)) {
+    const op = startAssign(ids, gid);
+    autoAfter(op);
+    if (op) {
       flight(clone, from, to);
       if (gid !== null && canvas.expandGroup) canvas.expandGroup(gid); // свёрнутая группа раскрывается
     }

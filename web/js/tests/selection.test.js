@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { createSelection, handleClick, rectsIntersect } from "../selection.js";
+import { createSelection, handleClick, rectsIntersect, bindF2 } from "../selection.js";
 
 const ids = [1, 2, 3, 4, 5, 6];
 
@@ -72,4 +72,38 @@ test("rectsIntersect", () => {
   assertEq(rectsIntersect(a, { x: 9, y: 9, w: 5, h: 5 }), true);
   assertEq(rectsIntersect(a, { x: 10, y: 0, w: 5, h: 5 }), false);
   assertEq(rectsIntersect(a, { x: -5, y: -5, w: 4, h: 4 }), false);
+});
+
+test("bindF2: one selected item, not in a field and not under a modal", () => {
+  const doc = new EventTarget();
+  const sel = createSelection();
+  const got = [];
+  let modalOpen = false;
+  bindF2(sel, (id) => got.push(id), doc, () => modalOpen);
+  const press = (key, target = null) => {
+    const e = new Event("keydown", { cancelable: true });
+    e.key = key;
+    Object.defineProperty(e, "target", { value: target });
+    doc.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  press("F2");
+  assertEq(got, []); // ничего не выделено
+  sel.set([4]);
+  assertEq(press("F2"), true);
+  assertEq(got, [4]);
+  press("F3");
+  sel.set([4, 5]);
+  press("F2");
+  assertEq(got, [4]); // несколько
+  sel.set([6]);
+  const input = document.createElement("input");
+  press("F2", input);
+  assertEq(got, [4]); // фокус в поле ввода
+  modalOpen = true;
+  press("F2");
+  assertEq(got, [4]); // открыто окно
+  modalOpen = false;
+  press("F2");
+  assertEq(got, [4, 6]);
 });

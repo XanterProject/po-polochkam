@@ -2,6 +2,7 @@
 // виртуальный список видимых узлов, выдвижение.
 import { rootKey } from "./store.js";
 import { showToast } from "./toast.js";
+import { displayName, isRenamed } from "./names.js";
 
 export const ROW_H = 28;
 const OVERSCAN = 6;
@@ -61,10 +62,12 @@ export function createSidebar({ store, selection, conn = null, root = document, 
   const rows = new Map(); // индекс -> узел DOM
 
   // ---------- модель видимых узлов ----------
+  // Скрыт в дереве: разложен сам или папка преобразована в группу и в ней нет нераспределённых элементов.
+  const hidden = (f) => placedSelf(f) || (f.converted_group_id != null && store.isConvertedHidden(f.id));
   function walk(items, depth, out) {
     let n = 0;
     for (const f of items) {
-      if (placedSelf(f)) continue;
+      if (hidden(f)) continue;
       n++;
       const isDir = f.kind === "dir";
       const open = isDir && expanded.has(f.id);
@@ -80,11 +83,11 @@ export function createSidebar({ store, selection, conn = null, root = document, 
   function walkSearch(items, depth, out, q) {
     let any = false;
     for (const f of items) {
-      if (placedSelf(f)) continue;
+      if (hidden(f)) continue;
       const isDir = f.kind === "dir";
       const sub = [];
       const subAny = isDir && f.loaded ? walkSearch(store.children(f.id), depth + 1, sub, q) : false;
-      if (subAny || f.name.toLowerCase().includes(q)) {
+      if (subAny || displayName(f).toLowerCase().includes(q)) {
         out.push({ kind: isDir ? "dir" : "file", id: f.id, f, depth, open: subAny });
         for (const s of sub) out.push(s);
         any = true;
@@ -120,13 +123,15 @@ export function createSidebar({ store, selection, conn = null, root = document, 
     if (nd.kind === "empty") return `e|${nd.depth}`;
     const p = pending.get(nd.id);
     const f = nd.f;
-    return `${nd.kind}|${f.id}|${nd.depth}|${f.name}|${f.rel_path}|${f.ext}|${nd.open}|${p ? p.state : ""}`;
+    return `${nd.kind}|${f.id}|${nd.depth}|${f.name}|${f.new_name}|${f.rel_path}|${f.ext}|${nd.open}|${p ? p.state : ""}`;
   }
 
   function fillRow(n, nd) {
     n.className = "vl-row vl-" + nd.kind;
     n.style.paddingLeft = 8 + nd.depth * INDENT + "px";
-    const [arrow, icon, name, ext] = n.children;
+    const [arrow, icon, name, mark, ext] = n.children;
+    mark.hidden = true;
+    mark.title = "";
     arrow.className = "row-arrow";
     arrow.textContent = "";
     ext.className = "row-ext";
@@ -149,8 +154,12 @@ export function createSidebar({ store, selection, conn = null, root = document, 
     const f = nd.f;
     n.dataset.id = f.id;
     n.dataset.kind = nd.kind;
-    name.textContent = f.name;
+    name.textContent = displayName(f);
     n.title = f.rel_path || f.name;
+    if (isRenamed(f)) {
+      mark.hidden = false;
+      mark.title = f.name; // исходное имя
+    }
     if (nd.kind === "dir") {
       const p = pending.get(f.id);
       icon.textContent = "📁";
@@ -184,7 +193,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
       let n = rows.get(i);
       if (!n) {
         n = document.createElement("div");
-        n.innerHTML = '<span class="row-arrow"></span><span class="row-icon"></span><span class="row-name"></span><span class="row-ext"></span>';
+        n.innerHTML = '<span class="row-arrow"></span><span class="row-icon"></span><span class="row-name"></span><span class="rename-mark" hidden>✎</span><span class="row-ext"></span>';
         n.style.top = i * ROW_H + "px";
         n.style.height = ROW_H + "px";
         n.dataset.index = i;

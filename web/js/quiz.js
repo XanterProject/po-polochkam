@@ -1,5 +1,6 @@
 // Режим опроса: полноэкранный слой, файлы по очереди, тег -> папка. Прогресс не сохраняется.
 import { suggest, resolve, middleEllipsis, queueIds, itemTitle } from "./quizmatch.js";
+import { isRenamed } from "./names.js";
 import { buildGroupPaths } from "./modal.js";
 import { showToast } from "./toast.js";
 
@@ -149,6 +150,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
       counter.hidden = false;
       counter.textContent = `${idx + 1} / ${N}`;
       nameEl.textContent = itemTitle(f);
+      nameEl.title = isRenamed(f) ? f.name : ""; // исходное имя
       fullPath = f.path;
       fitPath();
       chipsEl._sig = null;
