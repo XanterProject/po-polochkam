@@ -57,19 +57,6 @@ def demo_url(tmp_path_factory):
     yield from _serve(str(tmp / "state.db"))
 
 
-def dump_dom(url, tmp_path):
-    profile = tmp_path / "edge-profile"
-    try:
-        r = subprocess.run(
-            [EDGE, "--headless=new", "--disable-gpu", f"--user-data-dir={profile}",
-             "--virtual-time-budget=10000", "--dump-dom", url],
-            capture_output=True, timeout=90,
-        )
-    finally:
-        shutil.rmtree(profile, ignore_errors=True)
-    return r.stdout.decode("utf-8", "replace")
-
-
 def test_js_unit_tests(base_url, cdp_page):
     # в реальном времени (не virtual-time): часть тестов ждёт таймеры и анимации
     cdp_page.call("Page.navigate", url=base_url + "/tests.html")
@@ -82,8 +69,10 @@ def test_js_unit_tests(base_url, cdp_page):
     assert text.splitlines()[-1].startswith("ALL PASS"), text[-3000:]
 
 
-def test_main_layout(base_url, tmp_path):
-    dom = dump_dom(base_url + "/", tmp_path)
+def test_main_layout(base_url, cdp_page):
+    cdp_page.call("Page.navigate", url=base_url + "/")
+    _wait(cdp_page, "document.readyState === 'complete' && !!document.getElementById('overlay-root')")
+    dom = cdp_page.eval("document.documentElement.outerHTML")
     for i in ("tagsbar", "toolbar", "canvas", "sidebar", "quiz-btn", "unsorted-list",
               "scan-indicator", "overlay-root", "theme-toggle"):
         assert f'id="{i}"' in dom, i

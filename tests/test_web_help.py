@@ -166,7 +166,7 @@ def test_help_sections_and_debug_panel(page):
     assert cdp.eval("document.querySelector('.help-debug').hidden")
     _click_el(cdp, ".help-debug-btn")
     _w(cdp, "!document.querySelector('.help-debug').hidden", "панель отладки открыта")
-    _w(cdp, f"(({NB})(document.querySelector('.help-debug-grid').textContent)).includes('Версия схемы БД2')", "версия схемы")
+    _w(cdp, f"(({NB})(document.querySelector('.help-debug-grid').textContent)).includes('Версия схемы БД{db.SCHEMA_VERSION}')", "версия схемы")
     grid = cdp.eval("[...document.querySelectorAll('.help-debug-grid > div')].map((d) => d.textContent)")
     rows = dict(zip(grid[::2], grid[1::2]))
     assert rows["Соединение"] == "установлено"
