@@ -7,7 +7,7 @@ import pytest
 from sorter import db, scanner
 from sorter.state import State
 from test_web import EDGE, _click, _mouse, _serve, _wait, cdp_page  # noqa: F401
-from test_web_menus import FakeShell, _key, _type, _w
+from test_web_menus import LAST_MODAL_TEXT, FakeShell, _key, _type, _w
 
 pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не найден")
 
@@ -318,4 +318,110 @@ def test_quiz_reveal_expands_collapsed_sidebar_and_folder_chain(tree_env, cdp_pa
     _click(cdp, *_center(cdp, ".quiz-reveal"))
     _w(cdp, "!document.getElementById('sidebar').classList.contains('collapsed')", "панель раскрыта")
     _w(cdp, "document.querySelector('.vl-row.reveal .row-name') && document.querySelector('.vl-row.reveal .row-name').textContent === 'Бета'", "Бета подсвечена")
+    assert not cdp.errors, cdp.errors
+
+
+# ---------- цепочки тегов и «Разобрать папку» ----------
+@pytest.fixture(scope="module")
+def chain_env(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("quizchain")
+    src = tmp / "источник"
+    for rel in ("1.txt", "2.txt", "3.txt", "Б-папка/к1.txt", "Б-папка/к2.txt", "Я.txt"):
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    (src / "Пустая").mkdir()
+    conn = db.connect(str(tmp / "state.db"))
+    st = State(conn)
+    st.set_settings(sources=[str(src)])
+    lic = st.create_group("Лицензии", None, 0, 0)["id"]
+    edius = st.create_group("Эдиус", lic, 0, 0)["id"]
+    soft = st.create_group("Софт", None, 800, 0)["id"]
+    premiere = st.create_group("Премьер", lic, 0, 0)["id"]  # без тега
+    t_lic = st.create_tag("Лицензии")["id"]
+    t_ed = st.create_tag("Эдиус")["id"]
+    st.attach_tag(t_lic, "group", [lic])
+    st.attach_tag(t_ed, "group", [edius, soft])  # у «Эдиус» тега «Лицензии» нет
+    scanner.scan(conn, [str(src)], None)
+    conn.close()
+    gen = _serve(str(tmp / "state.db"))
+    yield next(gen), {"lic": lic, "edius": edius, "soft": soft, "premiere": premiere}
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+
+def _gid(cdp, name):
+    return cdp.eval(f"window.__app.store.files().find((f) => f.name === {json.dumps(name, ensure_ascii=False)}).group_id")
+
+
+def _name_is(cdp, name, what=""):
+    _w(cdp, f"document.querySelector('.quiz-name') && document.querySelector('.quiz-name').textContent === {json.dumps(name, ensure_ascii=False)}", what or name)
+
+
+def test_quiz_tag_chains_and_folder_breakdown(chain_env, cdp_page):
+    cdp = cdp_page
+    url, ids = chain_env
+    cdp.call("Page.navigate", url=url + "/")
+    assert _wait(cdp, "!!window.__app && window.__app.store.unsortedVisible().length === 6 && !!document.querySelector('.vl-row')", 150)
+    _open(cdp)
+    _name_is(cdp, "1.txt")
+    # кнопка «Разобрать папку» только у папок
+    assert _q(cdp, "q.querySelector('.quiz-breakdown').hidden") is True
+
+    # ---- «Лицензии, Эдиус»: сразу в подгруппу (тег «Эдиус» есть ещё у «Софт») ----
+    _type(cdp, "Лицензии, эд")
+    _w(cdp, "document.querySelectorAll('.quiz-sugg-item').length === 1", "подсказка по последнему сегменту")
+    assert cdp.eval("document.querySelector('.quiz-sugg-item').textContent") == "Эдиус"
+    _arrow(cdp, "ArrowDown")
+    _key(cdp, "Enter")
+    _name_is(cdp, "2.txt", "второй файл")
+    assert cdp.eval("document.querySelectorAll('.quiz-list').length") == 0
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === '1.txt').group_id === {ids['edius']}", "1.txt в Лицензии / Эдиус")
+
+    # ---- нет подгруппы: подтверждение, создание группы с новым тегом ----
+    _type(cdp, "лицензии, Вегас")
+    _key(cdp, "Enter")
+    _w(cdp, "!!document.querySelector('.modal-backdrop.open')", "окно подтверждения")
+    assert cdp.eval(LAST_MODAL_TEXT) == "Создать подгруппу „Вегас“ в „Лицензии“ (с тегом Вегас)?"
+    _click(cdp, *_center(cdp, ".modal-backdrop.open .modal-ok"))
+    _name_is(cdp, "3.txt", "третий файл")
+    vegas = cdp.eval(f"(window.__app.store.groups().find((g) => g.name === 'Вегас' && g.parent_id === {ids['lic']}) || {{}}).id")
+    assert vegas
+    tv = cdp.eval("(window.__app.store.tags().find((t) => t.name === 'Вегас') || {}).id")
+    assert tv
+    _w(cdp, f"window.__app.store.group({vegas}).tags.includes({tv})", "у новой группы тег")
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === '2.txt').group_id === {vegas}", "2.txt в Вегас")
+
+    # ---- у родителя есть «Премьер» без тега: используется она, тег добавлен ----
+    _type(cdp, "Лицензии, Премьер")
+    _key(cdp, "Enter")
+    _w(cdp, "!!document.querySelector('.modal-backdrop.open')", "окно подтверждения")
+    _click(cdp, *_center(cdp, ".modal-backdrop.open .modal-ok"))
+    _name_is(cdp, "📁 Б-папка", "папка")
+    tp = cdp.eval("(window.__app.store.tags().find((t) => t.name === 'Премьер') || {}).id")
+    assert tp
+    _w(cdp, f"window.__app.store.group({ids['premiere']}).tags.includes({tp})", "тег добавлен существующей группе")
+    _w(cdp, f"window.__app.store.files().find((f) => f.name === '3.txt').group_id === {ids['premiere']}", "3.txt в Премьер")
+    assert cdp.eval("window.__app.store.groups().filter((g) => g.name === 'Премьер').length") == 1
+
+    # ---- «Разобрать папку»: дети идут следующими, папка не возвращается ----
+    assert _q(cdp, "q.querySelector('.quiz-breakdown').hidden") is False
+    assert "Alt+R" in _q(cdp, "q.querySelector('.quiz-breakdown').textContent")
+    _click(cdp, *_center(cdp, ".quiz-breakdown"))
+    _name_is(cdp, "к1.txt", "первый ребёнок")
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _name_is(cdp, "к2.txt", "второй ребёнок")
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _name_is(cdp, "📁 Пустая", "пустая папка")
+    # клавиша Alt+R; пустая папка — тост и переход дальше
+    cdp.call("Input.dispatchKeyEvent", type="rawKeyDown", key="r", code="KeyR", windowsVirtualKeyCode=82, modifiers=1)
+    cdp.call("Input.dispatchKeyEvent", type="keyUp", key="r", code="KeyR", windowsVirtualKeyCode=82, modifiers=1)
+    _w(cdp, "[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Папка пуста'))", "тост «Папка пуста»")
+    _name_is(cdp, "Я.txt", "следующий элемент")
+    assert cdp.eval("document.querySelector('.quiz-input').value") == ""
+    _click(cdp, *_center(cdp, ".quiz-skip"))
+    _w(cdp, "document.querySelector('.quiz-body').classList.contains('is-done')", "экран «Готово» — папки не вернулись")
+    assert _gid(cdp, "Б-папка") is None and _gid(cdp, "Пустая") is None
     assert not cdp.errors, cdp.errors

@@ -1,6 +1,6 @@
 import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
-import { suggest, resolve, middleEllipsis, queueIds, itemTitle } from "../quizmatch.js";
+import { suggest, resolve, middleEllipsis, queueIds, itemTitle, parseChain, resolveChain, replaceLast } from "../quizmatch.js";
 
 const g = (id, name, tags = [], parent_id = null, kind = "user") => ({
   id, parent_id, name, kind, x: 0, y: 0, color: null, collapsed: null, tags,
@@ -96,4 +96,91 @@ test("quizmatch: queue and title use the display name; renamed gets ✎", () => 
   assertEq(itemTitle(items[1]), "а.txt ✎");
   assertEq(itemTitle({ name: "П", new_name: "Новая", kind: "dir" }), "📁 Новая ✎");
   assertEq(itemTitle(items[0]), "б.txt");
+});
+
+// ---------- цепочки тегов ----------
+test("quizmatch parseChain: commas, trim, empty segments dropped", () => {
+  assertEq(parseChain(" Лицензии ,эдиус, "), ["Лицензии", "эдиус"]);
+  assertEq(parseChain("Один"), ["Один"]);
+  assertEq(parseChain(" , ,"), []);
+});
+
+test("quizmatch suggest: works on the last segment; replaceLast keeps the head", () => {
+  const tags = [T(1, "Лицензии"), T(2, "Эдиус")];
+  assertEq(suggest("Лицензии, эд", tags).map((t) => t.id), [2]);
+  assertEq(suggest("Лицензии, ", tags), []);
+  assertEq(replaceLast("Лицензии, эд", "Эдиус"), "Лицензии, Эдиус");
+  assertEq(replaceLast("ли", "Лицензии"), "Лицензии");
+});
+
+// Лицензии(тег Л) > Эдиус(тег Э); Софт(тег Э) отдельно
+function chainStore(extraGroups = [], extraTags = []) {
+  return mk(
+    [T(1, "Лицензии"), T(2, "Эдиус"), ...extraTags],
+    [g(1, "Лицензии", [1]), g(2, "Эдиус", [2], 1), g(3, "Софт", [2]), ...extraGroups],
+  );
+}
+
+test("quizmatch resolveChain: tags are not inherited — Лицензии, Эдиус -> single", () => {
+  const r = resolveChain(["Лицензии", "Эдиус"], chainStore());
+  assertEq(r.mode, "single");
+  assertEq(r.groups.map((x) => x.id), [2]);
+  assertEq(r.tag.id, 2);
+});
+
+test("quizmatch resolveChain: case-insensitive; intermediate untagged group allowed", () => {
+  const s = mk(
+    [T(1, "Лицензии"), T(2, "Эдиус")],
+    [g(1, "Лицензии", [1]), g(4, "Промежуточная", [], 1), g(2, "Эдиус", [2], 4), g(3, "Софт", [2])],
+  );
+  const r = resolveChain(["лицензии", "ЭДИУС"], s);
+  assertEq(r.mode, "single");
+  assertEq(r.groups.map((x) => x.id), [2]);
+});
+
+test("quizmatch resolveChain: group matches if the tag is one of its tags", () => {
+  const s = mk([T(1, "Лицензии"), T(2, "Эдиус"), T(3, "Видео")], [g(1, "Лицензии", [3, 1]), g(2, "Эдиус", [3, 2], 1)]);
+  assertEq(resolveChain(["Лицензии", "Эдиус"], s).groups.map((x) => x.id), [2]);
+});
+
+test("quizmatch resolveChain: two matching -> choose, only those", () => {
+  const s = chainStore([g(4, "Старые", [2], 1)]);
+  const r = resolveChain(["Лицензии", "Эдиус"], s);
+  assertEq(r.mode, "choose");
+  assertEq(r.groups.map((x) => x.id), [4, 2]); // по полному пути: Лицензии / Старые, Лицензии / Эдиус
+});
+
+test("quizmatch resolveChain: Эдиус exists but not under Лицензии -> create in Лицензии", () => {
+  const s = mk([T(1, "Лицензии"), T(2, "Эдиус")], [g(1, "Лицензии", [1]), g(3, "Софт", [2])]);
+  const r = resolveChain(["Лицензии", "Эдиус"], s);
+  assertEq(r.mode, "create");
+  assertEq(r.groups, []);
+  assertEq(r.create.parents.map((x) => x.id), [1]);
+  assertEq(r.create.missing, ["Эдиус"]);
+});
+
+test("quizmatch resolveChain: deepest existing part; missing tail of several levels", () => {
+  const r = resolveChain(["Лицензии", "Эдиус", "2024", "Ключи"], chainStore([], [T(9, "2024")]));
+  assertEq(r.mode, "create");
+  assertEq(r.create.parents.map((x) => x.id), [2]);
+  assertEq(r.create.missing, ["2024", "Ключи"]);
+});
+
+test("quizmatch resolveChain: nothing exists -> top level, all missing; case ignored", () => {
+  const r = resolveChain(["нет", "совсем"], chainStore());
+  assertEq(r.mode, "create");
+  assertEq(r.create.parents, []);
+  assertEq(r.create.missing, ["нет", "совсем"]);
+  const r2 = resolveChain(["эдиус", "лицензии"], chainStore()); // порядок важен: Лицензии не внутри Эдиус
+  assertEq(r2.mode, "create");
+  assertEq(r2.create.parents.map((x) => x.id).sort(), [2, 3]);
+  assertEq(r2.create.missing, ["лицензии"]);
+});
+
+test("quizmatch resolveChain: trash ignored; one segment -> same as resolve", () => {
+  const s = chainStore([g(8, "!УДАЛЕНИЕ!", [1], null, "trash")]);
+  const r = resolveChain(["Эдиус"], s);
+  assertEq(r.mode, "choose");
+  assertEq(r.groups.map((x) => x.id), [2, 3]);
+  assertEq(resolveChain(["Лицензии"], s).groups.map((x) => x.id), [1]);
 });

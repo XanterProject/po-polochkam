@@ -5,9 +5,12 @@ import { displayName, isRenamed } from "./names.js";
 const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
 const norm = (s) => String(s ?? "").trim().toLowerCase();
 
-// Теги, имя которых начинается с ввода (без учёта регистра), по алфавиту, не больше 8.
+// Последний сегмент цепочки «A, B, C» (весь ввод, если запятых нет).
+const lastSegment = (input) => String(input ?? "").split(",").pop();
+
+// Теги, имя которых начинается с последнего сегмента ввода (без учёта регистра), по алфавиту, не больше 8.
 export function suggest(input, tags) {
-  const q = norm(input);
+  const q = norm(lastSegment(input));
   if (!q) return [];
   return tags
     .filter((t) => norm(t.name).startsWith(q))
@@ -27,6 +30,53 @@ export function resolve(input, store) {
   if (withTag.length === 1) return { tag, groups: withTag, mode: "single" };
   if (withTag.length > 1) return { tag, groups: withTag, mode: "choose" };
   return { tag, groups: sorted, mode: "all" };
+}
+
+// Цепочка тегов через запятую: сегменты без пробелов по краям, пустые отброшены.
+export function parseChain(input) {
+  return String(input ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+// Подстановка выбранного тега вместо последнего сегмента: «Лицензии, эд» -> «Лицензии, Эдиус».
+export function replaceLast(input, name) {
+  const s = String(input ?? "");
+  const i = s.lastIndexOf(",");
+  return i < 0 ? name : s.slice(0, i + 1) + " " + name;
+}
+
+// Цепочка сегментов -> {mode, groups, tag, create?}. Теги не наследуются: каждый сегмент ищется
+// по тегам своей группы; между уровнями допустимы промежуточные группы. Только user-группы.
+//   single/choose — группы с тегом последнего сегмента, у которых предки (по порядку) несут теги предыдущих;
+//   create — совпадений нет: create = {parents, missing} — самые глубокие группы, где цепочка обрывается
+//            (пусто — верхний уровень), и недостающие сегменты. Один сегмент — как resolve.
+export function resolveChain(segments, store) {
+  if (segments.length <= 1) return resolve(segments[0] ?? "", store);
+  const all = store.groups();
+  const byId = new Map(all.map((g) => [g.id, g]));
+  const sorted = buildGroupPaths(all).map((p) => byId.get(p.id));
+  const tags = segments.map((seg) => store.tags().find((t) => norm(t.name) === norm(seg)) || null);
+  const has = (g, k) => !!tags[k] && (g.tags || []).includes(tags[k].id);
+  // Совпадает ли префикс цепочки 0..k, оканчивающийся на группе g (жадно вверх по предкам).
+  const endsAt = (g, k) => {
+    if (!has(g, k)) return false;
+    let j = k - 1;
+    const seen = new Set([g.id]);
+    for (let c = byId.get(g.parent_id); c && j >= 0 && !seen.has(c.id); c = byId.get(c.parent_id)) {
+      seen.add(c.id);
+      if (c.kind !== "trash" && has(c, j)) j--;
+    }
+    return j < 0;
+  };
+  const n = segments.length;
+  const tag = tags[n - 1];
+  const full = sorted.filter((g) => endsAt(g, n - 1));
+  if (full.length === 1) return { tag, groups: full, mode: "single" };
+  if (full.length > 1) return { tag, groups: full, mode: "choose" };
+  for (let k = n - 2; k >= 0; k--) {
+    const parents = sorted.filter((g) => endsAt(g, k));
+    if (parents.length) return { tag, groups: [], mode: "create", create: { parents, missing: segments.slice(k + 1) } };
+  }
+  return { tag, groups: [], mode: "create", create: { parents: [], missing: segments.slice() } };
 }
 
 // Обрезка середины строки: fits(s) — помещается ли строка. Сохраняет начало и конец.

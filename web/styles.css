@@ -330,7 +330,8 @@ button:hover { border-color: var(--accent); }
 .quiz-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); height: 20px; line-height: 20px; }
 .quiz-chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 20px; }
 .quiz-chips .tag--chip { height: 20px; font-size: 12px; max-width: 200px; background: color-mix(in srgb, var(--text) 12%, transparent); color: var(--text); }
-.quiz-actions { display: flex; gap: 8px; }
+.quiz-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.quiz-breakdown[hidden] { display: none; }
 .quiz-tagrow { position: relative; display: flex; gap: 8px; }
 .quiz-input { flex: 1; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; min-width: 0; }
 .quiz-confirm { background: var(--accent); border-color: var(--accent); color: #fff; }
