@@ -104,8 +104,9 @@ def _barrier(cdp):
 
 
 def _settle(cdp):
-    """Камера не анимируется, отрисованы два кадра."""
+    """Камера не анимируется, CSS-переходы (сдвиг карточек и групп) закончились, отрисованы два кадра."""
     _w(cdp, "!window.__app.camera.isAnimating()", "камера остановилась")
+    cdp.eval("Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {})))")
     cdp.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
 
 
@@ -378,7 +379,7 @@ def test_link_via_picker_drag_goto_delete(page):
     _barrier(cdp)
     assert cdp.eval(f"window.__app.store.links().find((l) => l.id === {link_id}).container_group_id") == g["Софт"]
     # меню ярлыка: 1 — к оригиналу, 2 — удалить
-    _view(cdp, x0 - 60, y0 - 60)
+    _view(cdp, x0 - 60, y0 - 60)  # _view ждёт и конца сдвига карточки ярлыка
     _right_click(cdp, *_link_pt(cdp))
     _menu(cdp)
     assert cdp.eval(ITEMS_JS) == ["Перейти к оригиналу1", "Удалить ярлык2"]
