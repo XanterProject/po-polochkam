@@ -6,6 +6,7 @@ import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { fillChips } from "./tagsbar.js";
 import { displayName, isRenamed } from "./names.js";
+import { newGroupColor } from "./prefs.js";
 
 export const LOD_ZOOM = 0.35;
 const FOCUS_MIN_ZOOM = 0.4; // focusGroup не уводит в LOD
@@ -450,7 +451,7 @@ export function createCanvas(el, store, camera, conn) {
     const p = camera.screenToWorld(localPt(e));
     const name = await modal.prompt("Название новой группы:", "");
     if (name === null || !name.trim()) return;
-    conn.send("group.create", { parent_id: null, name: name.trim(), x: p.x, y: p.y })
+    conn.send("group.create", { parent_id: null, name: name.trim(), x: p.x, y: p.y, color: newGroupColor() })
       .catch((err) => showToast(err.message));
   });
 

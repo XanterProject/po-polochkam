@@ -14,6 +14,7 @@ const isPlacedSelf = (f) => (f.group_id ?? null) !== null || (f.x != null && f.y
 
 export function createStore() {
   let settings = {};
+  let serverVersion = ""; // версия программы из snapshot
   let scan = { running: false, scanned: 0 };
   const maps = { groups: new Map(), files: new Map(), tags: new Map(), links: new Map() };
   const subs = new Set();
@@ -81,6 +82,7 @@ export function createStore() {
   return {
     applySnapshot(s) {
       settings = { ...(s.settings || {}) };
+      serverVersion = s.version ? String(s.version) : serverVersion;
       scan = { ...(s.scan || { running: false, scanned: 0 }) };
       for (const k of Object.keys(maps)) fill(maps[k], s[k]);
       loaded = true;
@@ -111,6 +113,7 @@ export function createStore() {
     },
     settings: () => settings,
     version: () => version,
+    serverVersion: () => serverVersion,
     loaded: () => loaded,
     scan: () => scan,
     file: (id) => maps.files.get(id),

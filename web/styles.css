@@ -400,3 +400,12 @@ button:hover { border-color: var(--accent); }
   position: fixed; inset: 0; z-index: 6000; display: flex; align-items: center; justify-content: center;
   background: var(--bg); color: var(--text); font-size: 22px; text-align: center; padding: 24px;
 }
+
+/* ---------- настройки ---------- */
+.modal.settings { width: min(520px, calc(100vw - 32px)); height: min(520px, calc(100vh - 32px)); display: flex; flex-direction: column; }
+.settings-body { flex: 1; min-height: 0; overflow: auto; padding-right: 6px; margin-bottom: 14px; }
+.settings-section { margin-bottom: 14px; }
+.settings-check { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
+.settings-themes { display: flex; gap: 20px; }
+.settings-footer { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; text-align: center; }
+.help-note { margin: 14px 0 0; color: var(--muted); }

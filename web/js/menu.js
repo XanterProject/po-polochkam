@@ -3,6 +3,7 @@ import * as modal from "./modal.js";
 import { showToast } from "./toast.js";
 import { displayName, stemRange } from "./names.js";
 import { convertFolder } from "./convert.js";
+import { newGroupColor } from "./prefs.js";
 
 const rootEl = () => document.getElementById("overlay-root") || document.body;
 
@@ -233,13 +234,12 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
       send("item.rename", { item_id: f.id, name: name.trim() });
     },
     // Необратимо: папка становится группой со своими файлами и в дерево не возвращается.
-    // Цвет новой группы — Task 6 (newGroupColor); пока без цвета.
-    convert: (f) => convertFolder({ store, conn, id: f.id, color: null, toast: (t) => toast(t) }),
+    convert: (f) => convertFolder({ store, conn, id: f.id, color: newGroupColor(), toast: (t) => toast(t) }),
     copyPath: (_f, ids) => copy(ids.map((id) => (store.file(id) || {}).path).filter(Boolean).join("\n")),
     async newSubgroup(g) {
       const name = await modal.prompt("Название подгруппы:", "");
       if (name === null || !name.trim()) return;
-      send("group.create", { parent_id: g.id, name: name.trim(), x: 0, y: 0 });
+      send("group.create", { parent_id: g.id, name: name.trim(), x: 0, y: 0, color: newGroupColor() });
     },
     async rename(g) {
       const name = await modal.prompt("Новое название группы:", g.name);

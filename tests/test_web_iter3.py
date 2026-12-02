@@ -62,6 +62,12 @@ def _assign(cdp, fid, gid):
     _w(cdp, f"!!window.__app.canvas.boxOf({fid}, 'file')", "карточка в раскладке")
 
 
+def _prefs(cdp, **kw):
+    """Настройки интерфейса живут в localStorage; читаются при каждом обращении — перезагрузка не нужна."""
+    cdp.eval(f"localStorage.setItem('sorter.prefs', JSON.stringify(Object.assign({{}}, "
+             f"JSON.parse(localStorage.getItem('sorter.prefs') || '{{}}'), {json.dumps(kw)})))")
+
+
 def _f2(cdp):
     for t in ("keyDown", "keyUp"):
         cdp.call("Input.dispatchKeyEvent", type=t, key="F2", code="F2", windowsVirtualKeyCode=113)
@@ -185,7 +191,7 @@ def test_convert_folder_in_group_hides_it_from_tree(page):
 
 def test_auto_convert_on_drag_from_tree(page):
     cdp, gid = page, page.env["gid"]
-    cdp.eval("window.__sorterTest = { autoConvert: true }")
+    _prefs(cdp, autoConvert=True)
     folder = _fid(cdp, "Договоры")
     _drag(cdp, _row_pt(cdp, "Договоры"), _group_pt(cdp, gid))
     _w(cdp, f"window.__app.store.groups().some((g) => g.name === 'Договоры' && g.parent_id === {gid})", "подгруппа «Договоры»")
@@ -210,12 +216,12 @@ def test_auto_convert_on_drag_from_tree(page):
     _w(cdp, f"window.__app.store.file({other}).converted_group_id !== null", "папка преобразована")
 
     # папку, уже лежащую в пустоте, лишь передвинули в пустоте — не преобразуется (необратимо)
-    cdp.eval("window.__sorterTest = { autoConvert: false }")
+    _prefs(cdp, autoConvert=False)
     moved = _fid(cdp, "Мусор")
     cdp.eval(f"window.__app.conn.send('files.assign', {{ file_ids: [{moved}], group_id: null, x: 900, y: 40 }})")
     _w(cdp, f"window.__app.store.file({moved}).x === 900", "папка в пустоте")
     _w(cdp, f"!!window.__app.canvas.boxOf({moved}, 'file')", "карточка в пустоте")
-    cdp.eval("window.__sorterTest = { autoConvert: true }")
+    _prefs(cdp, autoConvert=True)
     a = _card_pt(cdp, moved)
     b = (a[0] + 60, a[1] + 120)
     assert cdp.eval(f"(() => {{ const r = document.getElementById('canvas').getBoundingClientRect(); "
@@ -228,7 +234,7 @@ def test_auto_convert_on_drag_from_tree(page):
     assert cdp.eval(f"window.__app.store.file({moved}).x") is not None
 
     # без флага — обычный перенос
-    cdp.eval("window.__sorterTest = { autoConvert: false }")
+    _prefs(cdp, autoConvert=False)
     photo = _fid(cdp, "Фото")
     _drag(cdp, _row_pt(cdp, "Фото"), _group_pt(cdp, gid))
     # точка броска может попасть в подгруппу «Договоры» — важно лишь, что папка легла в группу
@@ -236,4 +242,59 @@ def test_auto_convert_on_drag_from_tree(page):
     cdp.eval("new Promise((r) => setTimeout(r, 500))")
     assert cdp.eval("window.__app.store.groups().some((g) => g.name === 'Фото')") is False
     assert cdp.eval(f"window.__app.store.file({photo}).converted_group_id") is None
+    assert not cdp.errors, cdp.errors
+
+
+def _open_settings(cdp):
+    _click_el(cdp, "#settings-btn", dx=5, dy=5)
+    _modal(cdp, ".modal.settings")
+
+
+def test_settings_theme_persists_and_copyright(page):
+    cdp = page
+    assert cdp.eval("!!document.getElementById('theme-toggle')") is False
+    _open_settings(cdp)
+    foot = cdp.eval("document.querySelector('.settings-footer').textContent")
+    assert "XanterProject" in foot and "1.1.0" in foot and "MIT" in foot, foot
+    # прижато к низу окна
+    assert cdp.eval("""(() => { const d = document.querySelector('.modal.settings').getBoundingClientRect();
+      const f = document.querySelector('.settings-footer').getBoundingClientRect();
+      return d.bottom - f.bottom < 30; })()""")
+    assert cdp.eval("document.documentElement.dataset.theme") == "dark"
+    _click_el(cdp, ".settings-theme[value=light]")
+    _w(cdp, "document.documentElement.dataset.theme === 'light'", "светлая тема")
+    assert cdp.eval("JSON.parse(localStorage.getItem('sorter.prefs')).theme") == "light"
+    assert cdp.eval("!!document.querySelector('.modal.settings .help-debug-btn') && !!document.querySelector('.modal.settings .help-shutdown')")
+    _esc(cdp)
+    cdp.call("Page.reload")
+    _w(cdp, "!!window.__app && window.__app.store.loaded()", "перезагрузка")
+    assert cdp.eval("document.documentElement.dataset.theme") == "light"
+    assert not cdp.errors, cdp.errors
+
+
+def _esc(cdp):
+    _key(cdp, "Escape")
+    _w(cdp, NO_MODAL, "окно закрыто")
+
+
+def test_random_group_color_on_convert(page):
+    cdp, gid = page, page.env["gid"]
+    pal = cdp.eval("(async () => (await import('/js/modal.js')).COLORS)()")
+    _prefs(cdp, randomGroupColor=True)
+    folder = _fid(cdp, "Отчёты")
+    _assign(cdp, folder, gid)
+    _right_click(cdp, *_card_pt(cdp, folder))
+    _menu(cdp)
+    _key(cdp, "4")
+    _w(cdp, f"window.__app.store.groups().some((g) => g.name === 'Отчёты' && g.parent_id === {gid})", "подгруппа «Отчёты»")
+    color = cdp.eval(f"window.__app.store.groups().find((g) => g.name === 'Отчёты' && g.parent_id === {gid}).color")
+    assert color in pal, color
+    _prefs(cdp, randomGroupColor=False)
+    folder = _fid(cdp, "Фото")
+    _assign(cdp, folder, gid)
+    _right_click(cdp, *_card_pt(cdp, folder))
+    _menu(cdp)
+    _key(cdp, "4")
+    _w(cdp, f"window.__app.store.groups().some((g) => g.name === 'Фото' && g.parent_id === {gid})", "подгруппа «Фото»")
+    assert cdp.eval(f"window.__app.store.groups().find((g) => g.name === 'Фото' && g.parent_id === {gid}).color") is None
     assert not cdp.errors, cdp.errors

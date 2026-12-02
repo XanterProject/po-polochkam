@@ -11,6 +11,8 @@ import { createQuiz } from "./quiz.js";
 import { createApply } from "./apply.js";
 import { createProps } from "./props.js";
 import { createHelp } from "./help.js";
+import { createSettings } from "./settings.js";
+import { getPrefs, onPrefs, migrateTheme } from "./prefs.js";
 import { blockNativeDrag } from "./nativedrag.js";
 import { showToast } from "./toast.js";
 
@@ -35,9 +37,9 @@ window.addEventListener("unhandledrejection", (e) =>
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
-  const b = document.getElementById("theme-toggle");
-  if (b) b.textContent = theme === "light" ? "Тёмная тема" : "Светлая тема";
 }
+applyTheme(getPrefs().theme);
+onPrefs((p) => applyTheme(p.theme));
 
 const store = createStore();
 const conn = connect();
@@ -60,8 +62,7 @@ const dnd = createDnd({
   tagsEl: document.getElementById("tagsbar"),
   overlayRoot: document.getElementById("overlay-root"),
   listIds: sidebar.ids,
-  // Заглушка до настроек (Task 6: prefs.get().autoConvert). Флаг window.__sorterTest — только для тестов.
-  autoConvert: () => !!(window.__sorterTest && window.__sorterTest.autoConvert),
+  autoConvert: () => getPrefs().autoConvert,
 });
 const menus = attachContextMenus({
   store, conn, selection, canvas, dnd, props, sidebar,
@@ -83,19 +84,22 @@ const apply = createApply({
   scanEl: document.getElementById("scan-indicator"),
   overlayRoot: document.getElementById("overlay-root"),
 });
-const help = createHelp({ store, conn, overlayRoot: document.getElementById("overlay-root") });
+const help = createHelp({ overlayRoot: document.getElementById("overlay-root") });
+const settings = createSettings({ store, conn, overlayRoot: document.getElementById("overlay-root") });
+document.getElementById("settings-btn").addEventListener("click", () => settings.open());
 document.getElementById("help-btn").addEventListener("click", () => help.open());
 blockNativeDrag({
   onExternal: () => showToast("Файлы из Проводника сюда не перетаскиваются: папка-источник добавляется кнопкой «+ Источник»",
     document.getElementById("overlay-root"), 5000, "info"),
 });
-window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply, props, help };
+window.__app = { store, conn, camera, canvas, selection, sidebar, dnd, quiz, apply, props, help, settings };
 
 let everConnected = false;
 conn.on("snapshot", (m) => {
   everConnected = true;
   clearFatal();
   store.applySnapshot(m);
+  migrateTheme(store.settings().theme); // тема живёт в браузере; серверное значение нужно только первому запуску
 });
 conn.on("patch", (m) => store.applyPatch(m));
 conn.on("scan_progress", (m) => store.setScan({ running: m.running, scanned: m.scanned }));
@@ -105,18 +109,7 @@ conn.on("close", () => {
 conn.on("fatal", (m) => showFatal("Ошибка: " + m.message));
 
 store.subscribe(() => {
-  applyTheme(store.settings().theme);
   // файлы, исчезнувшие из store (скан), снимаются с выделения
   if (selection.size() && selection.ids().some((id) => !store.file(id))) selection.set(selection.ids().filter((id) => store.file(id)));
   if (selection.anchor() !== null && !store.file(selection.anchor())) selection.setAnchor(null);
-});
-
-document.getElementById("theme-toggle").addEventListener("click", () => {
-  const next = store.settings().theme === "light" ? "dark" : "light";
-  const prev = store.settings().theme || "dark";
-  store.applyPatch({ settings: { theme: next } }); // оптимистично, подписчик применит тему
-  conn.send("settings.set", { theme: next }).catch((e) => {
-    console.warn(e.message);
-    store.applyPatch({ settings: { theme: prev } });
-  });
 });

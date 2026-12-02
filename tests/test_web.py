@@ -74,7 +74,7 @@ def test_main_layout(base_url, cdp_page):
     _wait(cdp_page, "document.readyState === 'complete' && !!document.getElementById('overlay-root')")
     dom = cdp_page.eval("document.documentElement.outerHTML")
     for i in ("tagsbar", "toolbar", "canvas", "sidebar", "quiz-btn", "unsorted-list",
-              "scan-indicator", "overlay-root", "theme-toggle"):
+              "scan-indicator", "overlay-root", "settings-btn"):
         assert f'id="{i}"' in dom, i
     assert 'id="fatal-error"' not in dom, dom[-3000:]
     assert 'data-theme="dark"' in dom

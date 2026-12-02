@@ -4,6 +4,7 @@ import { filesWord, itemsWord } from "./sidebar.js";
 import { showToast } from "./toast.js";
 import { CARD_W, CARD_H } from "./layout.js";
 import { convertFolder } from "./convert.js";
+import { newGroupColor } from "./prefs.js";
 
 const THRESHOLD = 4;
 const FLIGHT_MS = 220;
@@ -236,7 +237,7 @@ export function createDnd({
     const dirs = autoConvertIds(op, (id) => store.file(id), (id) => store.group(id));
     if (!dirs.length || !(await op.done)) return;
     for (const id of dirs) {
-      await convertFolder({ store, conn, id, color: null, toast: (t) => showToast(t, overlayRoot) });
+      await convertFolder({ store, conn, id, color: newGroupColor(), toast: (t) => showToast(t, overlayRoot) });
     }
   }
 

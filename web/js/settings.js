@@ -1,0 +1,99 @@
+// Окно настроек (кнопка «Настройки»): оформление, поведение, сервис; внизу — копирайт и версия.
+import { openCustom, confirm } from "./modal.js";
+import { getPrefs, setPrefs } from "./prefs.js";
+import { buildDebugPanel, createShutdown } from "./help.js";
+
+export const AUTHOR = "XanterProject";
+
+export function copyrightLine(version) {
+  return `© 2026 ${AUTHOR} · MIT · версия ${version || "—"}`;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function checkbox(cls, label, checked, onChange) {
+  const l = el("label", "settings-check");
+  const i = el("input", cls);
+  i.type = "checkbox";
+  i.checked = checked;
+  i.addEventListener("change", () => onChange(i.checked));
+  l.append(i, el("span", "", label));
+  return l;
+}
+
+export function createSettings({ conn, store, overlayRoot = document.getElementById("overlay-root") }) {
+  const shutdown = createShutdown({ conn, overlayRoot, confirm });
+  let opened = false;
+
+  async function open() {
+    if (opened) return;
+    opened = true;
+    let debug = null;
+    await openCustom((dialog, finish) => {
+      dialog.classList.add("wide", "settings");
+      dialog.appendChild(el("div", "help-title", "Настройки"));
+      const body = el("div", "settings-body");
+      const prefs = getPrefs();
+
+      const section = (title) => {
+        const s = el("section", "settings-section");
+        s.appendChild(el("h3", "help-h", title));
+        body.appendChild(s);
+        return s;
+      };
+
+      const look = section("Оформление");
+      const themes = el("div", "settings-themes");
+      themes.setAttribute("role", "radiogroup");
+      for (const [value, label] of [["dark", "Тёмная тема"], ["light", "Светлая тема"]]) {
+        const l = el("label", "settings-check");
+        const r = el("input", "settings-theme");
+        r.type = "radio";
+        r.name = "sorter-theme";
+        r.value = value;
+        r.checked = prefs.theme === value;
+        r.addEventListener("change", () => { if (r.checked) setPrefs({ theme: value }); });
+        l.append(r, el("span", "", label));
+        themes.appendChild(l);
+      }
+      look.appendChild(themes);
+
+      const beh = section("Поведение");
+      beh.appendChild(checkbox("settings-random-color", "Случайный цвет новой группы", prefs.randomGroupColor,
+        (v) => setPrefs({ randomGroupColor: v })));
+      beh.appendChild(checkbox("settings-auto-convert", "Преобразовывать папку при переносе на поле", prefs.autoConvert,
+        (v) => setPrefs({ autoConvert: v })));
+
+      const svc = section("Сервис");
+      debug = buildDebugPanel({ store, conn, onShutdown: () => shutdown(() => finish(true)) });
+      svc.append(debug.button, debug.panel);
+      dialog.appendChild(body);
+
+      const row = el("div", "modal-buttons help-buttons");
+      const close = el("button", "modal-ok settings-close", "Закрыть");
+      close.type = "button";
+      close.addEventListener("click", () => finish(true));
+      row.append(close);
+      dialog.appendChild(row);
+
+      const ver = store.serverVersion && store.serverVersion();
+      const foot = el("div", "settings-footer", copyrightLine(ver));
+      dialog.appendChild(foot);
+      if (!ver) {
+        conn.send("debug.info")
+          .then((i) => { if (i && i.version) foot.textContent = copyrightLine(i.version); })
+          .catch(() => {});
+      }
+      return { ok: () => finish(true), focus: close };
+    }, true);
+    if (debug) debug.stop();
+    opened = false;
+  }
+
+  return { open };
+}

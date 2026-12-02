@@ -1,4 +1,4 @@
-"""Свойства в браузере, справка, панель «Отладка», выключение, меню папки, расформирование пустой группы.
+"""Свойства в браузере, справка, панель «Отладка» и выключение (в настройках), меню папки, расформирование пустой группы.
 
 Источник — настоящая папка во временном каталоге (shell.stat/dirsize читают диск); shell подменён.
 Реальные события мыши и клавиш в headless Edge, ожидания по условиям.
@@ -169,7 +169,7 @@ def test_folder_menu_and_dirsize_and_dblclick_in_group(page):
     assert not cdp.errors, cdp.errors
 
 
-def test_help_sections_and_debug_panel(page):
+def test_help_sections_without_debug(page):
     cdp = page
     _click_el(cdp, "#help-btn", dx=5, dy=5)
     _modal(cdp, ".modal.help")
@@ -177,6 +177,16 @@ def test_help_sections_and_debug_panel(page):
         "Полотно", "Панель и дерево", "Выделение", "Перетаскивание", "Меню и клавиши", "Теги", "Опрос", "Применить"]
     body = cdp.eval("document.querySelector('.help-body').textContent")
     assert "опустевшая папка удаляется" in body and "нераскрытая папка" in body and "Esc" in body
+    assert cdp.eval("document.querySelector('.help-note').textContent") == "Отладка и выключение — в Настройках"
+    assert not cdp.eval("!!document.querySelector('.help-debug, .help-debug-btn, .help-shutdown')")
+    _esc_modal(cdp)
+    assert not cdp.errors, cdp.errors
+
+
+def test_settings_debug_panel(page):
+    cdp = page
+    _click_el(cdp, "#settings-btn", dx=5, dy=5)
+    _modal(cdp, ".modal.settings")
     assert cdp.eval("document.querySelector('.help-debug').hidden")
     _click_el(cdp, ".help-debug-btn")
     _w(cdp, "!document.querySelector('.help-debug').hidden", "панель отладки открыта")
@@ -199,8 +209,8 @@ def test_shutdown_confirm_screen_and_no_reconnect(page):
       const W = WebSocket;
       window.WebSocket = class extends W { constructor(...a) { super(...a); window.__wsCount++; } };
     })()""")
-    _click_el(cdp, "#help-btn", dx=5, dy=5)
-    _modal(cdp, ".modal.help")
+    _click_el(cdp, "#settings-btn", dx=5, dy=5)
+    _modal(cdp, ".modal.settings")
     _click_el(cdp, ".help-debug-btn")
     _click_el(cdp, ".help-shutdown")
     _modal(cdp, ".modal.danger")
@@ -215,7 +225,7 @@ def test_shutdown_confirm_screen_and_no_reconnect(page):
     _w(cdp, "!!document.getElementById('shutdown-screen')", "экран выключения")
     assert cdp.eval("document.getElementById('shutdown-screen').textContent") == "Программа выключена. Можно закрыть вкладку."
     assert not cdp.eval("!!document.getElementById('fatal-error')")
-    _w(cdp, NO_MODAL, "справка закрыта")
+    _w(cdp, NO_MODAL, "настройки закрыты")
     time.sleep(2.6)  # дольше первой задержки переподключения (1 с)
     assert cdp.eval("window.__wsCount") == 0
     assert cdp.eval("window.__app.conn.isReady()") is False

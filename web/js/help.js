@@ -1,4 +1,5 @@
-// Справка (кнопка «?»): жесты, клавиши и правила «Применить»; внутри — панель «Отладка» и «Выключить программу».
+// Справка (кнопка «?»): жесты, клавиши и правила «Применить». Панель «Отладка» и «Выключить программу»
+// живут в окне настроек и берут отсюда готовые части (buildDebugPanel, createShutdown).
 import { openCustom, confirm } from "./modal.js";
 import { showToast } from "./toast.js";
 import { formatCount, plural } from "./apply.js";
@@ -139,10 +140,63 @@ function button(cls, text) {
   return b;
 }
 
-export function createHelp({ store, conn, overlayRoot = document.getElementById("overlay-root") }) {
-  const toast = (m) => showToast(m, overlayRoot, 5000, "error");
-  let opened = false;
+// Панель «Отладка»: кнопка-переключатель и сама панель (таблица + «Выключить программу»).
+// onShutdown вызывается по нажатию «Выключить программу». stop() гасит опрос сервера.
+export function buildDebugPanel({ store, conn, onShutdown }) {
+  const button_ = button("help-debug-btn", "Отладка");
+  button_.setAttribute("aria-expanded", "false");
+  const panel = el("div", "help-debug");
+  panel.hidden = true;
+  const table = el("div", "help-debug-grid");
+  const down = button("help-shutdown modal-ok danger", "Выключить программу");
+  panel.append(table, down);
+  let timer = null;
+  let seq = 0;
+  function paint(info) {
+    table.textContent = "";
+    const rows = debugRows(info, {
+      connected: conn.isReady ? conn.isReady() : true,
+      items: store.files().length,
+      visibleUnsorted: store.unsortedVisibleCount(),
+      scan: store.scan(),
+    });
+    for (const [k, v] of rows) {
+      table.appendChild(el("div", "help-debug-k", k));
+      table.appendChild(el("div", "help-debug-v", v));
+    }
+  }
+  async function refresh() {
+    const id = ++seq;
+    let info = null;
+    try {
+      info = await conn.send("debug.info");
+    } catch {
+      info = null; // нет связи — покажем то, что известно клиенту
+    }
+    if (id === seq && !panel.hidden) paint(info);
+  }
+  function stop() {
+    clearInterval(timer);
+    timer = null;
+  }
+  button_.addEventListener("click", () => {
+    panel.hidden = !panel.hidden;
+    button_.setAttribute("aria-expanded", String(!panel.hidden));
+    stop();
+    if (!panel.hidden) {
+      paint(null);
+      if (panel.scrollIntoView) panel.scrollIntoView({ block: "nearest" }); // кнопка «Выключить» должна быть видна
+      refresh();
+      timer = setInterval(refresh, 2000);
+    }
+  });
+  down.addEventListener("click", () => onShutdown());
+  return { button: button_, panel, stop };
+}
 
+// «Выключить программу»: подтверждение, app.shutdown, экран «выключена». Возвращает async (closeParent).
+export function createShutdown({ conn, overlayRoot = document.getElementById("overlay-root"), confirm: ask = confirm }) {
+  const toast = (m) => showToast(m, overlayRoot, 5000, "error");
   function showShutdown() {
     const old = document.getElementById("fatal-error");
     if (old) old.remove();
@@ -151,23 +205,27 @@ export function createHelp({ store, conn, overlayRoot = document.getElementById(
     s.setAttribute("role", "alert");
     overlayRoot.appendChild(s);
   }
-
-  async function shutdown(closeHelp) {
-    if (!(await confirm(SHUTDOWN_CONFIRM, { danger: true, okLabel: "Выключить" }))) return;
+  return async function shutdown(closeParent = () => {}) {
+    if (!(await ask(SHUTDOWN_CONFIRM, { danger: true, okLabel: "Выключить" }))) return;
     try {
       await conn.send("app.shutdown");
     } catch (e) {
       return toast(e && e.message ? e.message : String(e));
     }
     if (conn.stop) conn.stop(); // сервер завершается: переподключаться не нужно
-    closeHelp();
+    closeParent();
     showShutdown();
-  }
+  };
+}
+
+export const HELP_SERVICE_NOTE = "Отладка и выключение — в Настройках";
+
+export function createHelp({ overlayRoot = document.getElementById("overlay-root") } = {}) {
+  let opened = false;
 
   async function open() {
     if (opened) return;
     opened = true;
-    let timer = null;
     await openCustom((dialog, finish) => {
       dialog.classList.add("wide", "help");
       dialog.appendChild(el("div", "help-title", "Справка"));
@@ -180,62 +238,16 @@ export function createHelp({ store, conn, overlayRoot = document.getElementById(
         s.appendChild(ul);
         body.appendChild(s);
       }
+      body.appendChild(el("p", "help-note", HELP_SERVICE_NOTE));
       dialog.appendChild(body);
-
-      // ----- отладка -----
-      const dbgBtn = button("help-debug-btn", "Отладка");
-      dbgBtn.setAttribute("aria-expanded", "false");
-      const panel = el("div", "help-debug");
-      panel.hidden = true;
-      const table = el("div", "help-debug-grid");
-      const down = button("help-shutdown modal-ok danger", "Выключить программу");
-      panel.append(table, down);
-
-      let seq = 0;
-      function paint(info) {
-        table.textContent = "";
-        const rows = debugRows(info, {
-          connected: conn.isReady ? conn.isReady() : true,
-          items: store.files().length,
-          visibleUnsorted: store.unsortedVisibleCount(),
-          scan: store.scan(),
-        });
-        for (const [k, v] of rows) {
-          table.appendChild(el("div", "help-debug-k", k));
-          table.appendChild(el("div", "help-debug-v", v));
-        }
-      }
-      async function refresh() {
-        const id = ++seq;
-        let info = null;
-        try {
-          info = await conn.send("debug.info");
-        } catch {
-          info = null; // нет связи — покажем то, что известно клиенту
-        }
-        if (id === seq && !panel.hidden) paint(info);
-      }
-      dbgBtn.addEventListener("click", () => {
-        panel.hidden = !panel.hidden;
-        dbgBtn.setAttribute("aria-expanded", String(!panel.hidden));
-        clearInterval(timer);
-        timer = null;
-        if (!panel.hidden) {
-          paint(null);
-          refresh();
-          timer = setInterval(refresh, 2000);
-        }
-      });
-      down.addEventListener("click", () => shutdown(() => finish(true)));
 
       const row = el("div", "modal-buttons help-buttons");
       const close = button("modal-ok help-close", "Закрыть");
       close.addEventListener("click", () => finish(true));
-      row.append(dbgBtn, close);
-      dialog.append(panel, row);
+      row.append(close);
+      dialog.append(row);
       return { ok: () => finish(true), focus: close };
     }, true);
-    clearInterval(timer);
     opened = false;
   }
 
