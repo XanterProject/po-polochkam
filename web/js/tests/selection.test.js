@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { createSelection, handleClick, rectsIntersect, bindF2 } from "../selection.js";
+import { createSelection, handleClick, rectsIntersect, bindF2, OVERLAY_SELECTOR } from "../selection.js";
 
 const ids = [1, 2, 3, 4, 5, 6];
 
@@ -106,4 +106,29 @@ test("bindF2: one selected item, not in a field and not under a modal", () => {
   modalOpen = false;
   press("F2");
   assertEq(got, [4, 6]);
+});
+
+test("bindF2 (default busy): no prompt while the quiz, a modal (props/help) or the apply overlay is open", async () => {
+  // окна предыдущих тестов закрываются с анимацией — дождаться, пока их не останется
+  for (let i = 0; i < 100 && document.querySelector(OVERLAY_SELECTOR); i++) await new Promise((r) => setTimeout(r, 20));
+  const doc = new EventTarget();
+  const sel = createSelection();
+  const got = [];
+  bindF2(sel, (id) => got.push(id), doc);
+  sel.set([3]);
+  const press = () => {
+    const e = new Event("keydown", { cancelable: true });
+    e.key = "F2";
+    doc.dispatchEvent(e);
+  };
+  for (const cls of ["quiz", "modal-backdrop", "apply-overlay"]) {
+    const layer = document.createElement("div");
+    layer.className = cls;
+    document.body.appendChild(layer);
+    press();
+    layer.remove();
+    assertEq(got, [], cls);
+  }
+  press();
+  assertEq(got, [3]);
 });

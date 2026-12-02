@@ -210,6 +210,24 @@ def test_auto_convert_on_drag_from_tree(page):
     _w(cdp, "window.__app.store.groups().some((g) => g.name === 'Прочее' && g.parent_id === null)", "группа «Прочее»")
     _w(cdp, f"window.__app.store.file({other}).converted_group_id !== null", "папка преобразована")
 
+    # папку, уже лежащую в пустоте, лишь передвинули в пустоте — не преобразуется (необратимо)
+    cdp.eval("window.__sorterTest = { autoConvert: false }")
+    moved = _fid(cdp, "Мусор")
+    cdp.eval(f"window.__app.conn.send('files.assign', {{ file_ids: [{moved}], group_id: null, x: 900, y: 40 }})")
+    _w(cdp, f"window.__app.store.file({moved}).x === 900", "папка в пустоте")
+    _w(cdp, f"!!window.__app.canvas.boxOf({moved}, 'file')", "карточка в пустоте")
+    cdp.eval("window.__sorterTest = { autoConvert: true }")
+    a = _card_pt(cdp, moved)
+    b = (a[0] + 60, a[1] + 120)
+    assert cdp.eval(f"(() => {{ const r = document.getElementById('canvas').getBoundingClientRect(); "
+                    f"return window.__app.canvas.groupAt({{ x: {b[0]} - r.left, y: {b[1]} - r.top }}) === null; }})()")
+    _drag(cdp, a, b)
+    _w(cdp, f"window.__app.store.file({moved}).y !== 40", "папка передвинута")
+    cdp.eval("new Promise((r) => setTimeout(r, 500))")
+    assert cdp.eval(f"window.__app.store.file({moved}).converted_group_id") is None
+    assert cdp.eval("window.__app.store.groups().some((g) => g.name === 'Мусор')") is False
+    assert cdp.eval(f"window.__app.store.file({moved}).x") is not None
+
     # без флага — обычный перенос
     cdp.eval("window.__sorterTest = { autoConvert: false }")
     photo = _fid(cdp, "Фото")

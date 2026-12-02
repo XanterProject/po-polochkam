@@ -76,8 +76,10 @@ export function bindEscape(sel, doc = document) {
 }
 
 // F2 — переименовать единственный выделенный элемент. Не срабатывает в полях ввода,
-// при открытом окне или меню (busy) и при выделении из нескольких элементов.
-const defaultBusy = () => !!document.querySelector(".modal-backdrop.open, .ctx-menu");
+// при открытом окне, меню или слое поверх полотна (busy) и при выделении из нескольких элементов.
+// Окна (свойства, справка, подтверждения) — .modal-backdrop; опрос — .quiz; применение — .apply-overlay.
+export const OVERLAY_SELECTOR = ".modal-backdrop, .quiz, .apply-overlay, .ctx-menu, [aria-modal='true']";
+const defaultBusy = () => !!document.querySelector(OVERLAY_SELECTOR);
 export function bindF2(sel, onRename, doc = document, busy = defaultBusy) {
   doc.addEventListener("keydown", (e) => {
     if (e.key !== "F2" || sel.size() !== 1) return;

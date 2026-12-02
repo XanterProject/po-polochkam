@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { rollbackFiles, placeFiles } from "../dnd.js";
+import { rollbackFiles, placeFiles, autoConvertIds } from "../dnd.js";
 
 const f = (id, group_id, extra = {}) => ({ id, name: "f" + id, group_id, tags: [], ...extra });
 const lookup = (arr) => (id) => arr.find((x) => x.id === id);
@@ -47,4 +47,16 @@ test("rollback returns a void item from a group to its spot", () => {
   assertEq(rollbackFiles(prev, 3, lookup(cur)), [f(1, null, { x: 5, y: 6 })]);
   // в панель (gid null без координат): элемент, который тем временем положили в пустоту, не трогаем
   assertEq(rollbackFiles([f(2, 4)], null, lookup([f(2, null, { x: 1, y: 1 })])), []);
+});
+
+test("autoConvertIds: tree/void/group -> user group or void; not a void-to-void move, not trash/sidebar, folders only", () => {
+  const files = { 1: { kind: "dir" }, 2: { kind: "dir" }, 3: { kind: "file" } };
+  const groups = { 7: { kind: "user" }, 9: { kind: "trash" } };
+  const ids = (op) => autoConvertIds({ wasVoid: new Set(), pos: null, ...op }, (id) => files[id], (id) => groups[id]);
+  assertEq(ids({ ids: [1, 3], gid: 7 }), [1]); // из дерева в группу
+  assertEq(ids({ ids: [1, 2], gid: 7, wasVoid: new Set([1]) }), [1, 2]); // из пустоты в группу — тоже
+  assertEq(ids({ ids: [1], gid: null, pos: { x: 0, y: 0 } }), [1]); // из дерева/группы в пустоту
+  assertEq(ids({ ids: [1, 2], gid: null, pos: { x: 0, y: 0 }, wasVoid: new Set([1]) }), [2]); // 1 лишь передвинута
+  assertEq(ids({ ids: [1], gid: 9 }), []); // !УДАЛЕНИЕ!
+  assertEq(ids({ ids: [1], gid: null }), []); // в панель
 });

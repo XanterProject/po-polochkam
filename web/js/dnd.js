@@ -37,6 +37,15 @@ export function rollbackFiles(prev, gid, getFile, pos = null) {
   return out;
 }
 
+// Какие папки преобразовать после переноса op ({ids, gid, pos, wasVoid}).
+export function autoConvertIds(op, getFile, getGroup) {
+  if (op.gid !== null) {
+    const g = getGroup(op.gid);
+    if (!g || g.kind !== "user") return [];
+  } else if (!op.pos) return [];
+  return op.ids.filter((id) => (getFile(id) || {}).kind === "dir" && !(op.pos && op.wasVoid.has(id)));
+}
+
 const inRect = (r, x, y) => x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 
 // autoConvert: () => boolean — после переноса папки на поле (user-группа или пустота) преобразовать её в группу.
@@ -213,17 +222,18 @@ export function createDnd({
       showToast("Не удалось перенести файлы: " + err.message, overlayRoot);
       return false;
     });
-    return { ids: file_ids, gid, pos, done };
+    // лежали ли элементы в пустоте до переноса (для автопреобразования)
+    const wasVoid = new Set(prev.filter((f) => (f.group_id ?? null) === null && f.x != null && f.y != null).map((f) => f.id));
+    return { ids: file_ids, gid, pos, wasVoid, done };
   }
   const assignFiles = (ids, gid, type, pos) => startAssign(ids, gid, type, pos) !== null;
 
   // Автопреобразование: только перенос мышью на поле (user-группа или пустота), не в «!УДАЛЕНИЕ!»,
-  // не в панель и не из опроса. Папки — по одной, последовательно.
+  // не в панель и не из опроса. Папку, которую лишь передвинули в пустоте (была в пустоте — осталась
+  // в пустоте), не трогаем: преобразование необратимо. Папки — по одной, последовательно.
   async function autoAfter(op) {
     if (!op || !autoConvert()) return;
-    const g = op.gid !== null ? store.group(op.gid) : null;
-    if (op.gid !== null ? !g || g.kind !== "user" : !op.pos) return;
-    const dirs = op.ids.filter((id) => (store.file(id) || {}).kind === "dir");
+    const dirs = autoConvertIds(op, (id) => store.file(id), (id) => store.group(id));
     if (!dirs.length || !(await op.done)) return;
     for (const id of dirs) {
       await convertFolder({ store, conn, id, color: null, toast: (t) => showToast(t, overlayRoot) });
