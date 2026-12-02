@@ -309,6 +309,8 @@ INSIDE_JS = """((sel) => { const e = document.querySelector(sel); if (!e) return
 def _small_window(cdp, w=800, h=320):
     cdp.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
     _w(cdp, f"innerWidth === {w} && innerHeight === {h}", "размер окна")
+    # событие resize приходит с задержкой и закрыло бы открытое следом меню: даём ему пройти
+    cdp.eval("(async () => { for (let i = 0; i < 5; i++) await new Promise((r) => requestAnimationFrame(r)); })()")
 
 
 def _inside(cdp, sel):
