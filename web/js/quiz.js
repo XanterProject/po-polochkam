@@ -1,5 +1,5 @@
 // Режим опроса: полноэкранный слой, файлы по очереди, тег -> папка. Прогресс не сохраняется.
-import { suggest, resolve, resolveChain, parseChain, replaceLast, middleEllipsis, queueIds, itemTitle } from "./quizmatch.js";
+import { suggest, resolve, resolveChain, parseChain, replaceLast, lastSegment, middleEllipsis, queueIds, itemTitle } from "./quizmatch.js";
 import { isRenamed } from "./names.js";
 import { buildGroupPaths, confirm as confirmModal } from "./modal.js";
 import { newGroupColor } from "./prefs.js";
@@ -174,7 +174,7 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
     function renderSugg() {
       const items = suggest(input.value, store.tags());
       // единственный подсказанный тег, равный последнему сегменту ввода, не показываем
-      const last = input.value.split(",").pop().trim().toLowerCase();
+      const last = lastSegment(input.value).trim().toLowerCase();
       const exact = items.length === 1 && items[0].name.toLowerCase() === last;
       sugg = { items: exact ? [] : items, cur: -1 };
       suggEl.textContent = "";
@@ -252,12 +252,15 @@ export function createQuiz({ store, conn, canvas, assignFiles, props, sidebar, o
     }
     async function confirm() {
       const f = current();
-      const text = input.value.trim();
-      if (!f || !text || busy || list) return;
-      // цепочка «A, B, C» (тег с запятой в имени, введённый целиком, остаётся одиночным)
-      const segs = parseChain(text);
-      const whole = store.tags().some((t) => t.name.trim().toLowerCase() === text.toLowerCase());
+      const raw = input.value.trim();
+      if (!f || !raw || busy || list) return;
+      // цепочка «A, B, C» (тег с запятой в имени, введённый целиком, остаётся одиночным);
+      // «Тег, » — это просто «Тег», а одни запятые — пустой ввод
+      const segs = parseChain(raw);
+      const whole = store.tags().some((t) => t.name.trim().toLowerCase() === raw.toLowerCase());
+      if (!whole && !segs.length) return;
       if (segs.length > 1 && !whole) return confirmChain(f, segs);
+      const text = whole ? raw : segs[0];
       let r = resolve(text, store);
       if (!r.tag) {
         setBusy(true);

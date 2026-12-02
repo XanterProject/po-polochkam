@@ -6,7 +6,7 @@ const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" })
 const norm = (s) => String(s ?? "").trim().toLowerCase();
 
 // Последний сегмент цепочки «A, B, C» (весь ввод, если запятых нет).
-const lastSegment = (input) => String(input ?? "").split(",").pop();
+export const lastSegment = (input) => String(input ?? "").split(",").pop();
 
 // Теги, имя которых начинается с последнего сегмента ввода (без учёта регистра), по алфавиту, не больше 8.
 export function suggest(input, tags) {

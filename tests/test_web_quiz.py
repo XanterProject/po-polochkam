@@ -370,6 +370,24 @@ def test_quiz_tag_chains_and_folder_breakdown(chain_env, cdp_page):
     # кнопка «Разобрать папку» только у папок
     assert _q(cdp, "q.querySelector('.quiz-breakdown').hidden") is True
 
+    # ---- одни запятые — пустой ввод; «Тег, » — это «Тег» (без мусорного тега с запятой) ----
+    ntags = cdp.eval("window.__app.store.tags().length")
+    _type(cdp, ",")
+    _key(cdp, "Enter")
+    cdp.eval("new Promise((r) => setTimeout(r, 300))")
+    assert cdp.eval("window.__app.store.tags().length") == ntags
+    assert cdp.eval("document.querySelectorAll('.quiz-list').length") == 0
+    cdp.eval("document.querySelector('.quiz-input').value = ''")
+    _type(cdp, "Новый, ")
+    _key(cdp, "Enter")
+    _w(cdp, "document.querySelectorAll('.quiz-group').length > 0", "список всех групп для нового тега")
+    names = cdp.eval("window.__app.store.tags().map((t) => t.name)")
+    assert "Новый" in names and not any("," in n for n in names), names
+    _key(cdp, "Escape")
+    _w(cdp, "document.querySelectorAll('.quiz-list').length === 0", "список закрыт")
+    cdp.eval("document.querySelector('.quiz-input').value = ''")
+    _name_is(cdp, "1.txt")
+
     # ---- «Лицензии, Эдиус»: сразу в подгруппу (тег «Эдиус» есть ещё у «Софт») ----
     _type(cdp, "Лицензии, эд")
     _w(cdp, "document.querySelectorAll('.quiz-sugg-item').length === 1", "подсказка по последнему сегменту")
