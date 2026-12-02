@@ -813,3 +813,104 @@ def test_rename_end_to_end_with_real_plan(conn, state, tmp_path):
     assert names == 0
     again = build_plan(state.snapshot(), os.path.exists)
     assert [o for o in again.ops if o.kind != "rmdir"] == []
+
+
+def test_rename_after_runtime_suffix_does_not_touch_foreign_file(conn, tmp_path):
+    """Цель папки заняли после предпросмотра, и в чужой папке лежит файл с тем же именем:
+    переименовывается наш файл в «a (2)», чужой не трогается, запись базы — на наш."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt", "MINE")
+    did = add_db_dir(conn, d, str(src))
+    fid = add_db_child(conn, d + "\\f.txt", str(src), did)
+    conn.execute("UPDATE files SET new_name='g.txt' WHERE id=?", (fid,))
+    conn.commit()
+    planned = str(dst / "G" / "a")
+    plan = Plan(ops=[Op("move_dir", d, planned, did),
+                     Op("rename", planned + "\\f.txt", planned + "\\g.txt", fid)])
+    run_id = applier.start_run(conn, plan)
+    mk(planned + "\\f.txt", "FOREIGN")  # цель заняли, внутри — одноимённый чужой файл
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    real = str(dst / "G" / "a (2)")
+    assert res.failed == [] and res.done == 2
+    assert sorted(os.listdir(planned)) == ["f.txt"]
+    with open(planned + "\\f.txt", encoding="utf-8") as f:
+        assert f.read() == "FOREIGN"
+    with open(real + "\\g.txt", encoding="utf-8") as f:
+        assert f.read() == "MINE"
+    assert not os.path.exists(real + "\\f.txt")
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["new_name"]) == (real + "\\g.txt", "g.txt", None)
+    ops = conn.execute("SELECT src, dst FROM apply_ops WHERE run_id=? AND seq=1", (run_id,)).fetchone()
+    assert (ops["src"], ops["dst"]) == (real + "\\f.txt", real + "\\g.txt")
+
+
+def test_move_into_moving_dir_follows_runtime_suffix(conn, tmp_path):
+    """Файл, который по плану кладётся внутрь переезжающей папки, попадает в её
+    фактическое место (« (2)»), а не в чужую папку, занявшую цель."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt")
+    x = mk(str(src / "x.txt"), "X")
+    did = add_db_dir(conn, d, str(src))
+    add_db_child(conn, d + "\\f.txt", str(src), did)
+    xid = add_db_file(conn, x, str(src))
+    planned = str(dst / "G" / "a")
+    plan = Plan(ops=[Op("move_dir", d, planned, did),
+                     Op("move", x, planned + "\\x.txt", xid)])
+    run_id = applier.start_run(conn, plan)
+    os.makedirs(planned)  # цель заняли
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    real = str(dst / "G" / "a (2)")
+    assert res.failed == [] and res.done == 2
+    assert os.listdir(planned) == []
+    assert os.path.exists(real + "\\x.txt") and os.path.exists(real + "\\f.txt")
+    assert row(conn, xid)["path"] == real + "\\x.txt"
+
+
+def test_rmdir_under_runtime_suffixed_dir_targets_actual_path(conn, tmp_path):
+    """rmdir внутри переехавшей с суффиксом папки удаляет нашу опустевшую подпапку,
+    а не одноимённую пустую чужую."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\sub\\f.txt")
+    did = add_db_dir(conn, d, str(src))
+    sid = add_db_child(conn, d + "\\sub", str(src), did, "dir")
+    fid = add_db_child(conn, d + "\\sub\\f.txt", str(src), sid)
+    planned = str(dst / "G" / "a")
+    other = str(dst / "H" / "f.txt")
+    plan = Plan(ops=[Op("move_dir", d, planned, did),
+                     Op("move", planned + "\\sub\\f.txt", other, fid),
+                     Op("rmdir", None, planned + "\\sub", None)])
+    run_id = applier.start_run(conn, plan)
+    os.makedirs(planned + "\\sub")  # цель заняли; чужая пустая подпапка с тем же именем
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    real = str(dst / "G" / "a (2)")
+    assert res.failed == [] and res.done == 3
+    assert os.path.isdir(planned + "\\sub")  # чужая цела
+    assert not os.path.exists(real + "\\sub")
+    assert os.path.exists(other) and row(conn, fid)["path"] == other
+    assert res.removed_dirs == [real + "\\sub"]
+
+
+def test_failed_suffixed_dir_move_restores_pending_paths(conn, tmp_path):
+    """Перенос папки с суффиксом не удался: оставшимся операциям возвращаются прежние пути."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt")
+    x = mk(str(src / "x.txt"))
+    did = add_db_dir(conn, d, str(src))
+    xid = add_db_file(conn, x, str(src))
+    planned = str(dst / "G" / "a")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, planned, did),
+                                               Op("move", x, planned + "\\x.txt", xid)]))
+    os.makedirs(planned)
+
+    def boom(s, t):
+        if s == d:
+            raise PermissionError("занято")
+    fs = SpyFs(on_move=boom)
+    res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
+    assert len(res.failed) == 1
+    got = conn.execute("SELECT dst FROM apply_ops WHERE run_id=? AND seq=1", (run_id,)).fetchone()[0]
+    assert got == planned + "\\x.txt"

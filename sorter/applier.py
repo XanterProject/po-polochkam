@@ -139,13 +139,18 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
         "SELECT COUNT(*) FROM apply_ops WHERE run_id=? AND status IN ('pending','started')",
         (run_id,)).fetchone()[0]
     try:
-        todo = conn.execute(
-            "SELECT seq, kind, src, dst, file_id, status FROM apply_ops"
-            " WHERE run_id=? AND status IN ('pending','started') ORDER BY seq", (run_id,)
-        ).fetchall()
-        for op in todo:
-            seq, kind, src, dst = op["seq"], op["kind"], op["src"], op["dst"]
+        todo = [r[0] for r in conn.execute(
+            "SELECT seq FROM apply_ops"
+            " WHERE run_id=? AND status IN ('pending','started') ORDER BY seq", (run_id,))]
+        for seq in todo:
+            # src/dst читаются заново: предыдущая операция могла переписать пути
+            # оставшихся (папка легла не туда, куда планировалось, — см. _redirect_pending)
+            op = conn.execute("SELECT seq, kind, src, dst, file_id, status FROM apply_ops"
+                              " WHERE run_id=? AND seq=?", (run_id, seq)).fetchone()
+            kind, src, dst = op["kind"], op["src"], op["dst"]
+            planned_dst = dst
             was_started = op["status"] == "started"
+            redirected: list | None = None  # снимок переписанных операций (для отката)
 
             def finish(status, error=None, files_update=None):
                 conn.execute("UPDATE apply_ops SET status=?, error=?, dst=? "
@@ -164,11 +169,14 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                     if was_started and not fs.exists(src) and fs.exists(dst):
                         moved = True  # переименование успело, журнал — нет
                     else:
-                        if not fs.exists(src) and kind == "rename":
-                            # папка-предок уехала не туда, куда планировалось (unique_path при
-                            # выполнении): путь элемента в базе уже переписан — берём его
+                        if kind == "rename":
+                            # src в журнале — путь, запланированный на будущее. Если папка-предок
+                            # легла не туда (unique_path при выполнении), по этому пути может
+                            # лежать ЧУЖОЙ одноимённый файл. Истина — текущий путь элемента в
+                            # базе (его держит _rewrite_descendants): берём его до проверок.
                             cur = _current_path(conn, op["file_id"])
-                            if cur and cur != src and fs.exists(cur):
+                            if (cur and ntpath.normcase(cur) != ntpath.normcase(src)
+                                    and (fs.exists(cur) or not fs.exists(src))):
                                 src = cur
                                 dst = ntpath.join(ntpath.dirname(cur), ntpath.basename(dst))
                         if not fs.exists(src):
@@ -178,6 +186,9 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                             dst = unique_path(dst, fs.exists, is_dir=is_dir)
                         conn.execute("UPDATE apply_ops SET status='started', src=?, dst=? "
                                      "WHERE run_id=? AND seq=?", (src, dst, run_id, seq))
+                        if is_dir and dst != planned_dst:
+                            # в той же транзакции, что и started: после сбоя журнал согласован
+                            redirected = _redirect_pending(conn, run_id, seq, planned_dst, dst)
                         conn.commit()
                         fs.move(src, dst)
                         moved = True
@@ -226,6 +237,9 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
                     finish("done", error=note)
                     log(src, dst, f"OK ({note})")
                 else:
+                    if redirected:  # папка не переехала: вернуть оставшимся прежние пути
+                        conn.executemany("UPDATE apply_ops SET src=?, dst=? WHERE run_id=? AND seq=?",
+                                         [(s, d, run_id, q) for q, s, d in redirected])
                     finish("failed", error=msg)
                     log(src, dst, f"ERROR: {msg}")
             processed += 1
@@ -237,6 +251,34 @@ def execute(conn, run_id: int, fs: FsOps, on_progress: Callable[[int, int], None
         if log_file:
             log_file.close()
     return _result(conn, run_id)
+
+
+def _redirect_pending(conn, run_id: int, seq: int, old: str, new: str) -> list:
+    """Папка ложится в new вместо запланированного old: оставшиеся pending-операции запуска,
+    чьи src/dst равны old или лежат под ним (переносы внутрь, переименования, rmdir, ярлыки),
+    переписываются на new — иначе они попали бы в чужую папку, занявшую old.
+    Возвращает снимок [(seq, src, dst)] до переписывания. Без commit."""
+    op, np_ = old.rstrip("\\") + "\\", new.rstrip("\\") + "\\"
+
+    def moved(p):
+        if p is None:
+            return p
+        if p == old.rstrip("\\"):
+            return new.rstrip("\\")
+        if p.startswith(op):
+            return np_ + p[len(op):]
+        return p
+
+    rows = conn.execute("SELECT seq, src, dst FROM apply_ops WHERE run_id=? AND seq>?"
+                        " AND status='pending'", (run_id, seq)).fetchall()
+    before = []
+    for r in rows:
+        s, d = moved(r["src"]), moved(r["dst"])
+        if (s, d) != (r["src"], r["dst"]):
+            before.append((r["seq"], r["src"], r["dst"]))
+            conn.execute("UPDATE apply_ops SET src=?, dst=? WHERE run_id=? AND seq=?",
+                         (s, d, run_id, r["seq"]))
+    return before
 
 
 def _is_dir_row(conn, file_id) -> bool:
