@@ -301,6 +301,8 @@ def test_neighbours_move_with_the_collapse_animation(page):
 
 def test_no_position_transition_while_dragging_group(page):
     cdp, ids = page, page.ids
+    # как выше: без эмуляции при reduced-motion переходов нет вовсе и тест проходил бы впустую
+    cdp.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "no-preference"}])
     frames(cdp)
     cdp.eval("new Promise((r) => setTimeout(r, 100))")
     bb = box(cdp, ids["Б"])

@@ -893,8 +893,9 @@ def test_rmdir_under_runtime_suffixed_dir_targets_actual_path(conn, tmp_path):
     assert res.removed_dirs == [real + "\\sub"]
 
 
-def test_failed_suffixed_dir_move_restores_pending_paths(conn, tmp_path):
-    """Перенос папки с суффиксом не удался: оставшимся операциям возвращаются прежние пути."""
+def test_failed_suffixed_dir_move_fails_ops_inside_it(conn, tmp_path):
+    """Перенос папки с суффиксом не удался: операции внутри её (запланированного или
+    переписанного) места не выполняются — там не наша папка."""
     src, dst = tmp_path / "src", tmp_path / "dst"
     d = str(src / "a")
     mk(d + "\\f.txt")
@@ -911,6 +912,51 @@ def test_failed_suffixed_dir_move_restores_pending_paths(conn, tmp_path):
             raise PermissionError("занято")
     fs = SpyFs(on_move=boom)
     res = applier.execute(conn, run_id, fs, log_dir=str(tmp_path / "logs"))
-    assert len(res.failed) == 1
-    got = conn.execute("SELECT dst FROM apply_ops WHERE run_id=? AND seq=1", (run_id,)).fetchone()[0]
-    assert got == planned + "\\x.txt"
+    assert len(res.failed) == 2
+    r = conn.execute("SELECT status, error FROM apply_ops WHERE run_id=? AND seq=1", (run_id,)).fetchone()
+    assert (r["status"], r["error"]) == ("failed", "папка не перенесена")
+    assert os.path.exists(x) and os.listdir(planned) == []
+    assert not os.path.exists(str(dst / "G" / "a (2)"))
+    assert row(conn, xid)["path"] == x
+
+
+def test_vanished_source_dir_never_renames_foreign_file(conn, tmp_path):
+    """Папку пользователя унесли после предпросмотра, цель заняла чужая папка с одноимённым
+    файлом: перенос папки — «файл исчез», переименование — failed, чужой файл цел, запись
+    базы не тронута."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    d = str(src / "a")
+    mk(d + "\\f.txt", "MINE")
+    did = add_db_dir(conn, d, str(src))
+    fid = add_db_child(conn, d + "\\f.txt", str(src), did)
+    conn.execute("UPDATE files SET new_name='g.txt' WHERE id=?", (fid,))
+    conn.commit()
+    planned = str(dst / "G" / "a")
+    run_id = applier.start_run(conn, Plan(ops=[Op("move_dir", d, planned, did),
+                                               Op("rename", planned + "\\f.txt", planned + "\\g.txt", fid)]))
+    os.rename(d, str(tmp_path / "elsewhere_a"))
+    mk(planned + "\\f.txt", "FOREIGN")
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert len(res.failed) == 2 and res.renamed == 0
+    assert os.listdir(planned) == ["f.txt"]
+    with open(planned + "\\f.txt", encoding="utf-8") as f:
+        assert f.read() == "FOREIGN"
+    r = _db_full(conn, fid)
+    assert (r["path"], r["name"], r["new_name"]) == (d + "\\f.txt", "f.txt", "g.txt")
+
+
+def test_rename_with_vanished_current_path_fails_not_planned_src(conn, tmp_path):
+    """1a без подстраховки 2: путь элемента в базе исчез — переименование failed, даже если
+    по запланированному src что-то лежит."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    p = str(src / "a" / "f.txt")  # в базе; на диске нет
+    fid = add_db_file(conn, p, str(src))
+    conn.execute("UPDATE files SET new_name='g.txt' WHERE id=?", (fid,))
+    conn.commit()
+    planned = str(dst / "G" / "a")
+    mk(planned + "\\f.txt", "FOREIGN")
+    run_id = applier.start_run(conn, Plan(ops=[Op("rename", planned + "\\f.txt", planned + "\\g.txt", fid)]))
+    res = applier.execute(conn, run_id, RealFs(), log_dir=str(tmp_path / "logs"))
+    assert len(res.failed) == 1 and "исчез" in res.failed[0]["error"]
+    assert os.listdir(planned) == ["f.txt"]
+    assert row(conn, fid)["path"] == p

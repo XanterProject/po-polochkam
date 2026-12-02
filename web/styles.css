@@ -350,6 +350,7 @@ button:hover { border-color: var(--accent); }
 .quiz-sugg-item:hover, .quiz-sugg-item.focus { background: color-mix(in srgb, var(--accent) 25%, transparent); }
 .quiz-list { max-height: 280px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; outline: none; }
 .quiz-list:focus-within { border-color: var(--accent); }
+.quiz-list-head { margin: 0 0 6px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 .quiz-done { display: none; flex-direction: column; align-items: center; gap: 14px; padding: 24px 0; }
 .quiz-done-text { font-size: 20px; }
 .quiz-body.is-done > :not(.quiz-done) { display: none; }
