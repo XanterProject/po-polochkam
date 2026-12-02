@@ -298,3 +298,85 @@ def test_random_group_color_on_convert(page):
     _w(cdp, f"window.__app.store.groups().some((g) => g.name === 'Фото' && g.parent_id === {gid})", "подгруппа «Фото»")
     assert cdp.eval(f"window.__app.store.groups().find((g) => g.name === 'Фото' && g.parent_id === {gid}).color") is None
     assert not cdp.errors, cdp.errors
+
+
+# ---------- окна внутри окна браузера ----------
+INSIDE_JS = """((sel) => { const e = document.querySelector(sel); if (!e) return null;
+  const r = e.getBoundingClientRect();
+  return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: innerWidth, h: innerHeight }; })"""
+
+
+def _small_window(cdp, w=800, h=320):
+    cdp.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
+    _w(cdp, f"innerWidth === {w} && innerHeight === {h}", "размер окна")
+
+
+def _inside(cdp, sel):
+    # ждём, пока окно перестанет двигаться (анимация появления)
+    cdp.eval(f"(async () => {{ for (let i = 0; i < 40; i++) await new Promise((r) => requestAnimationFrame(r)); }})()")
+    r = cdp.eval(f"{INSIDE_JS}({json.dumps(sel)})")
+    assert r, f"нет элемента {sel}"
+    assert r["l"] >= 0 and r["t"] >= 0 and r["r"] <= r["w"] and r["b"] <= r["h"], (sel, r)
+
+
+def _scrolls(cdp, sel):
+    r = cdp.eval(f"""(() => {{ const e = document.querySelector({json.dumps(sel)});
+      return {{ over: e.scrollHeight > e.clientHeight, ov: getComputedStyle(e).overflowY }}; }})()""")
+    assert r["over"] and r["ov"] in ("auto", "scroll"), (sel, r)
+
+
+def test_overlays_stay_inside_small_window(page):
+    cdp = page
+    # свойства открываем в большом окне (в маленьком строка дерева может не поместиться), потом сжимаем
+    _right_click(cdp, *_row_pt(cdp, "conflict.pdf"))
+    _menu(cdp)
+    _key(cdp, "3")
+    _modal(cdp, ".modal.props")
+    _small_window(cdp)
+    _inside(cdp, ".modal.props")
+    _inside(cdp, ".modal.props .modal-buttons")
+    _scrolls(cdp, ".props-grid")
+    _esc(cdp)
+    # справка: шапка и кнопка на месте, тело прокручивается
+    _click_el(cdp, "#help-btn", dx=5, dy=5)
+    _modal(cdp, ".modal")
+    _inside(cdp, ".modal")
+    _inside(cdp, ".modal .modal-buttons")
+    _scrolls(cdp, ".help-body")
+    _esc(cdp)
+    # настройки (отладка раскрыта — тело длиннее)
+    _open_settings(cdp)
+    _click_el(cdp, ".modal.settings .help-debug-btn")
+    _inside(cdp, ".modal.settings")
+    _inside(cdp, ".modal.settings .modal-buttons")
+    _scrolls(cdp, ".settings-body")
+    _esc(cdp)
+    # выбор группы: длинный список
+    cdp.eval("""(async () => { const m = await import('/js/modal.js');
+      window.__pick = m.pickGroup('Выберите группу', Array.from({ length: 60 }, (_, i) => ({ id: i + 1, path: 'Группа ' + (i + 1) }))); })()""")
+    _modal(cdp, ".group-list")
+    _inside(cdp, ".modal")
+    _inside(cdp, ".modal .modal-buttons")
+    _scrolls(cdp, ".group-list")
+    _esc(cdp)
+    # опрос (совсем низкое окно — содержимое точно не помещается)
+    _small_window(cdp, 800, 220)
+    _click_el(cdp, "#quiz-btn", dx=5, dy=5)
+    _w(cdp, "!!document.querySelector('.quiz.open')", "опрос открыт")
+    _inside(cdp, ".quiz-panel")
+    _inside(cdp, ".quiz-head")
+    _scrolls(cdp, ".quiz-body")
+    _key(cdp, "Escape")
+    _w(cdp, "!document.querySelector('.quiz')", "опрос закрыт")
+    assert not cdp.errors, cdp.errors
+
+
+def test_context_menu_stays_inside_window(page):
+    cdp = page
+    _small_window(cdp)
+    cdp.eval("""(async () => { const m = await import('/js/menu.js');
+      m.openMenu({ x: 790, y: 310 }, Array.from({ length: 14 }, (_, i) => ({ hotkey: (i % 9) + 1, label: 'Пункт ' + i, action() {} }))); })()""")
+    _menu(cdp)
+    _inside(cdp, ".ctx-menu")
+    _scrolls(cdp, ".ctx-menu")
+    assert not cdp.errors, cdp.errors

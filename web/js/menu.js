@@ -164,9 +164,10 @@ export function openMenu(screenPt, items) {
 
   rootEl().appendChild(menu);
   // внутри окна: после вставки известен размер
-  const r = menu.getBoundingClientRect();
-  const x = Math.max(0, Math.min(screenPt.x, innerWidth - r.width));
-  const y = Math.max(0, Math.min(screenPt.y, innerHeight - r.height));
+  // offset*, а не getBoundingClientRect: до появления меню оно сжато scale(.96)
+  const M = 8;
+  const x = Math.max(M, Math.min(screenPt.x, innerWidth - menu.offsetWidth - M));
+  const y = Math.max(M, Math.min(screenPt.y, innerHeight - menu.offsetHeight - M));
   menu.style.left = x + "px";
   menu.style.top = y + "px";
   requestAnimationFrame(() => menu.classList.add("open"));

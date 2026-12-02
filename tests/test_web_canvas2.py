@@ -278,3 +278,35 @@ def test_drop_onto_collapsed_group_expands_it(page):
     frames(cdp)
     assert box(cdp, f6, "file") is not None
     assert not cdp.errors, cdp.errors
+
+
+TRANSITION_JS = """((sel) => { const e = document.querySelector(sel); const s = getComputedStyle(e);
+  const props = s.transitionProperty.split(', '), durs = s.transitionDuration.split(', ');
+  const m = {}; props.forEach((p, i) => { m[p] = durs[i % durs.length]; }); return m; })"""
+
+
+def test_neighbours_move_with_the_collapse_animation(page):
+    cdp, ids = page, page.ids
+    frames(cdp)
+    cdp.eval("new Promise((r) => setTimeout(r, 100))")  # .fresh снимается на следующих кадрах
+    frames(cdp)
+    g = cdp.eval(f"{TRANSITION_JS}('.group[data-id=\"{ids['А']}\"]')")
+    c = cdp.eval(f"{TRANSITION_JS}('.card-file')")
+    assert g["height"] != "0s" and g["top"] == g["height"] and g["left"] == g["height"], g
+    assert c["top"] == g["height"] and c["left"] == g["height"], c
+
+
+def test_no_position_transition_while_dragging_group(page):
+    cdp, ids = page, page.ids
+    frames(cdp)
+    cdp.eval("new Promise((r) => setTimeout(r, 100))")
+    bb = box(cdp, ids["Б"])
+    head = scr(cdp, bb["x"] + 40, bb["y"] + 15)
+    _drag_hold(cdp, head, (head[0] + 60, head[1] + 40))
+    try:
+        g = cdp.eval(f"{TRANSITION_JS}('.group[data-id=\"{ids['Б']}\"]')")
+        assert g.get("top", "0s") == "0s" and g.get("left", "0s") == "0s" and g.get("height", "0s") == "0s", g
+    finally:
+        _mouse(cdp, "mouseReleased", head[0] + 60, head[1] + 40, button="left", clickCount=1)
+    _wait(cdp, "!document.querySelector('.world.moving')", 50)
+    assert not cdp.errors, cdp.errors

@@ -392,6 +392,7 @@ export function createCanvas(el, store, camera, conn) {
         const ok = handle ? gdrag.startResize(id, handle.dataset.edge, pt) : gdrag.startMove(id, pt);
         if (!ok) return;
         gesture = { type: "group" };
+        world.classList.add("moving"); // перенос/ресайз группы идёт без анимации положения
       } else if (!node || node.classList.contains("group")) {
         // хук выделения рамкой (Shift+перетаскивание); вернул true — жест его
         if (e.shiftKey && api.onBackgroundDrag && api.onBackgroundDrag(e, pt)) return;
@@ -422,6 +423,7 @@ export function createCanvas(el, store, camera, conn) {
     const gs = gesture;
     gesture = null;
     el.classList.remove("grabbing");
+    world.classList.remove("moving");
     if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
     if (gs.type === "group") gdrag.end(localPt(e), cancelled);
     else if (!gs.moved && !cancelled && api.onBackgroundClick) api.onBackgroundClick(); // клик по пустому месту

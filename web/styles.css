@@ -106,10 +106,13 @@ button:hover { border-color: var(--accent); }
   --gc: var(--accent);
   border: 2px solid var(--gc); border-radius: 8px;
   background: color-mix(in srgb, var(--panel) 88%, var(--gc));
-  transition: height var(--t-med) var(--ease);
+  transition: height var(--t-med) var(--ease), left var(--t-med) var(--ease), top var(--t-med) var(--ease);
   overflow: hidden;
 }
-.group.fresh, .world > .fresh { transition: none; }
+/* соседи сдвигаются тем же временем и кривой, что высота сворачиваемой группы */
+.world > .card { transition: left var(--t-med) var(--ease), top var(--t-med) var(--ease); }
+/* без анимации: первое появление и жест над группой (перенос, ресайз) */
+.group.fresh, .world > .fresh, .world.moving > div { transition: none; }
 .group.trash { --gc: var(--danger); }
 .group-header {
   display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px;
@@ -245,6 +248,7 @@ button:hover { border-color: var(--accent); }
   position: fixed; z-index: 4000; min-width: 230px; padding: 4px;
   background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, .4);
+  max-height: calc(100vh - 16px); overflow-y: auto;
   opacity: 0; transform: scale(.96); transform-origin: top left;
   transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
@@ -266,12 +270,17 @@ button:hover { border-color: var(--accent); }
 .modal-backdrop.open { opacity: 1; }
 #overlay-root > .modal-backdrop:not(.open) { pointer-events: none; }
 .modal {
-  width: min(440px, calc(100vw - 32px)); padding: 18px; background: var(--panel); color: var(--text);
+  width: min(440px, calc(100vw - 32px)); max-width: calc(100vw - 32px); max-height: calc(100vh - 32px);
+  display: flex; flex-direction: column; padding: 18px; background: var(--panel); color: var(--text);
   border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 16px 48px rgba(0, 0, 0, .5);
   transform: translateY(8px) scale(.97); transition: transform var(--t-med) var(--ease);
 }
 .modal-backdrop.open .modal { transform: none; }
 .modal.danger { border-color: var(--danger); }
+/* шапка и кнопки не прокручиваются, тело — да */
+.modal > * { flex-shrink: 0; }
+.modal > .modal-text, .modal > .props-grid, .modal > .help-body, .modal > .settings-body,
+.modal > .group-list, .modal > .report-table { flex-shrink: 1; min-height: 0; overflow: auto; }
 .modal-text { white-space: pre-line; margin-bottom: 14px; }
 .modal-input {
   width: 100%; font: inherit; color: var(--text); background: var(--bg);
@@ -323,9 +332,9 @@ button:hover { border-color: var(--accent); }
 }
 .quiz.open { opacity: 1; }
 .quiz-panel { width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 32px); display: flex; flex-direction: column; gap: 14px; }
-.quiz-head { display: flex; align-items: center; justify-content: space-between; min-height: 34px; }
+.quiz-head { flex: none; display: flex; align-items: center; justify-content: space-between; min-height: 34px; }
 .quiz-counter { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
-.quiz-body { display: flex; flex-direction: column; gap: 14px; padding: 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.quiz-body { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
 .quiz-name { font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
 .quiz-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); height: 20px; line-height: 20px; }
 .quiz-chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 20px; }
@@ -387,7 +396,7 @@ button:hover { border-color: var(--accent); }
 .props-spinner[hidden] { display: none; }
 .props-buttons { flex-wrap: wrap; }
 @media (prefers-reduced-motion: reduce) { .props-spinner { animation: none; } }
-.help-body { max-height: calc(100vh - 260px); overflow: auto; padding-right: 6px; margin-bottom: 14px; }
+.help-body { overflow: auto; padding-right: 6px; margin-bottom: 14px; }
 .help-h { margin: 14px 0 6px; font-size: 14px; color: var(--accent); }
 .help-section:first-child .help-h { margin-top: 0; }
 .help-section ul { margin: 0; padding-left: 20px; }
@@ -403,7 +412,7 @@ button:hover { border-color: var(--accent); }
 }
 
 /* ---------- настройки ---------- */
-.modal.settings { width: min(520px, calc(100vw - 32px)); height: min(520px, calc(100vh - 32px)); display: flex; flex-direction: column; }
+.modal.settings { width: min(520px, calc(100vw - 32px)); height: min(520px, calc(100vh - 32px)); }
 .settings-body { flex: 1; min-height: 0; overflow: auto; padding-right: 6px; margin-bottom: 14px; }
 .settings-section { margin-bottom: 14px; }
 .settings-check { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
