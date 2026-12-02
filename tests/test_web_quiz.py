@@ -310,7 +310,7 @@ def test_quiz_reveal_expands_collapsed_sidebar_and_folder_chain(tree_env, cdp_pa
     assert _name(cdp) == "📁 Бета"
     # «Свойства» открывают окно в браузере; Esc закрывает его, а не опрос
     _click(cdp, *_center(cdp, ".quiz-props"))
-    _w(cdp, "!!document.querySelector('.modal.props')", "окно свойств")
+    _w(cdp, "!!document.querySelector('.modal-backdrop.open .modal.props')", "окно свойств открыто")
     assert cdp.eval("document.querySelector('.props-type').textContent") == "Папка"
     _key(cdp, "Escape")
     _w(cdp, "!document.querySelector('.modal-backdrop')", "окно свойств закрыто")
