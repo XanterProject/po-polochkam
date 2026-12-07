@@ -1,0 +1,20 @@
+name: Предложить функцию
+description: Чего не хватает программе
+title: "Предложение: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Предложение **видно всем**: не указывайте личные данные, пути и названия своих файлов.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что добавить
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Зачем это нужно
+      description: Какую задачу вы решаете и как обходитесь сейчас.
