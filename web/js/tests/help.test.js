@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { HELP_SECTIONS, debugRows, createHelp, HELP_SERVICE_NOTE } from "../help.js";
+import { HELP_SECTIONS, debugRows, createHelp } from "../help.js";
 
 const nb = (s) => s.replace(/\s/g, " ");
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
@@ -46,7 +46,7 @@ test("debugRows: без ответа сервера и с ответом", () =>
 
 const top = () => [...document.querySelectorAll(".modal-backdrop.open")].pop();
 
-test("help: без панели «Отладка» и «Выключить», есть строка про Настройки", async () => {
+test("help: без панели «Отладка» и «Выключить», без строки про Настройки", async () => {
   const root = document.createElement("div");
   document.body.appendChild(root);
   const help = createHelp({ overlayRoot: root });
@@ -55,8 +55,8 @@ test("help: без панели «Отладка» и «Выключить», е
   assertEq(top().querySelector(".help-debug"), null);
   assertEq(top().querySelector(".help-debug-btn"), null);
   assertEq(top().querySelector(".help-shutdown"), null);
-  assertEq(top().querySelector(".help-note").textContent, "Отладка и выключение — в Настройках");
-  assertEq(HELP_SERVICE_NOTE, "Отладка и выключение — в Настройках");
+  assertEq(top().querySelector(".help-note"), null);
+  assertEq(top().textContent.includes("Отладка и выключение"), false);
   top().querySelector(".help-close").click();
   await p;
   root.remove();

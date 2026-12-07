@@ -9,6 +9,19 @@ const OVERSCAN = 6;
 const INDENT = 14;
 const WAIT_TEXT = "Ждём окончания сканирования…";
 
+export const UNSORTED_DIR = "Не распределённое";
+export const UNSORTED_ROOT_LABEL = "Не распределённое (в назначении)";
+
+const normPath = (p) => String(p || "").replace(/[\\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+
+// Подпись корня дерева: «Назначение\Не распределённое» — явная подпись, иначе сам путь.
+export function rootLabel(path, destination) {
+  if (destination && normPath(path) === normPath(destination) + "\\" + UNSORTED_DIR.toLowerCase()) {
+    return UNSORTED_ROOT_LABEL;
+  }
+  return path;
+}
+
 const normExt = (e) => (e || "").replace(/^\./, "").toLowerCase();
 const placedSelf = (f) => (f.group_id ?? null) !== null || (f.x != null && f.y != null);
 
@@ -119,7 +132,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
 
   // ---------- отрисовка ----------
   function nodeKey(nd) {
-    if (nd.kind === "root") return `r|${nd.root.key}|${nd.root.path}|${nd.open}`;
+    if (nd.kind === "root") return `r|${nd.root.key}|${nd.root.path}|${nd.open}|${store.settings().destination || ""}`;
     if (nd.kind === "empty") return `e|${nd.depth}`;
     const p = pending.get(nd.id);
     const f = nd.f;
@@ -141,7 +154,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
     if (nd.kind === "root") {
       arrow.textContent = nd.open ? "▾" : "▸";
       icon.textContent = "📁";
-      name.textContent = nd.root.path;
+      name.textContent = rootLabel(nd.root.path, store.settings().destination);
       n.title = nd.root.path;
       return;
     }
@@ -236,7 +249,7 @@ export function createSidebar({ store, selection, conn = null, root = document, 
   const scheduleBuild = () => {
     if (!frame) frame = requestAnimationFrame(() => ((frame = 0), build()));
   };
-  const sig = () => store.version() + "#" + (store.settings().sources || []).join("|");
+  const sig = () => store.version() + "#" + (store.settings().sources || []).join("|") + "#" + (store.settings().destination || "");
 
   // ---------- раскрытие ----------
   // Ждёт, пока в store появится патч с loaded=true для папки (ack приходит раньше патча).

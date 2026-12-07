@@ -28,7 +28,7 @@ export const HELP_SECTIONS = [
       "Поиск ищет только по уже открытым папкам. Под полем — счётчик нераспределённых элементов.",
       "Папку можно перетащить на полотно целиком — она переедет со всем содержимым как есть. Из раскрытой папки можно забирать файлы и подпапки по отдельности.",
       "Нераспределённые папки: нераскрытая папка при «Применить» уходит в «Не распределённое» целиком; раскрытая папка обрабатывается по своему содержимому; папка, опустевшая после того как из неё забрали всё, удаляется (в «!УДАЛЕНИЕ!» она не попадает).",
-      "Источники и назначение выбираются в верхней панели. Скан обновляет дерево сам; «Обновить сейчас» запускает его вручную, интервал задаётся рядом.",
+      "Источники и назначение выбираются в верхней панели. Скан обновляет дерево сам; «Обновить сейчас» запускает его вручную, интервал задаётся в «Настройках».",
     ],
   },
   {
@@ -127,6 +127,32 @@ export const SHUTDOWN_CONFIRM =
   "Выключить программу? Сервер остановится и страница перестанет работать; запустить её снова можно через run.bat. " +
   "Файлы на диске не затрагиваются.";
 
+// ---------- ошибки страницы (JS): живут в памяти страницы, показываются в «Отладке» ----------
+const pageErrors = [];
+const PAGE_ERRORS_MAX = 200;
+
+export function addPageError(message, path = null) {
+  const text = String(message || "");
+  const last = pageErrors[0];
+  if (last && last.message === text && last.path === path) return;
+  pageErrors.unshift({ at: new Date().toISOString(), source: "страница", message: text, path });
+  if (pageErrors.length > PAGE_ERRORS_MAX) pageErrors.length = PAGE_ERRORS_MAX;
+}
+
+export function pageErrorItems() {
+  return pageErrors.slice();
+}
+
+// Серверные ошибки и ошибки страницы одним списком, новые сверху (время — ISO, сравнение строк).
+export function mergeErrors(server, page) {
+  return [...(server || []), ...(page || [])].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+}
+
+function errorStamp(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2}:\d{2})/.exec(String(iso || ""));
+  return m ? `${m[4]} (${m[3]}.${m[2]}.${m[1]})` : "";
+}
+
 // ---------- DOM ----------
 
 function el(tag, cls, text) {
@@ -152,7 +178,32 @@ export function buildDebugPanel({ store, conn, onShutdown }) {
   const table = el("div", "help-debug-grid");
   // кнопка выключения возвращается отдельно (shutdown): её ставят прямо в раздел, вне панели
   const down = button("help-shutdown modal-ok danger", "Выключить программу");
-  panel.append(table);
+  const errBox = el("div", "debug-errors");
+  const errHead = el("div", "debug-errors-head");
+  errHead.appendChild(el("strong", "", "Ошибки"));
+  const logBtn = button("debug-open-log", "Открыть журнал");
+  errHead.appendChild(logBtn);
+  const errList = el("div", "debug-errors-list");
+  errBox.append(errHead, errList);
+  panel.append(table, errBox);
+  let logDir = null;
+  logBtn.addEventListener("click", () => {
+    if (!logDir) return;
+    conn.send("debug.reveal_log").catch(() => {});
+  });
+  function paintErrors(items) {
+    errList.textContent = "";
+    if (!items.length) {
+      errList.appendChild(el("div", "debug-errors-empty", "Ошибок нет"));
+      return;
+    }
+    for (const it of items) {
+      const row = el("div", "debug-err");
+      row.appendChild(el("div", "debug-err-meta", `${errorStamp(it.at)} · ${it.source}${it.path ? " · " + it.path : ""}`));
+      row.appendChild(el("div", "debug-err-msg", it.message));
+      errList.appendChild(row);
+    }
+  }
   let timer = null;
   let seq = 0;
   function paint(info) {
@@ -176,7 +227,19 @@ export function buildDebugPanel({ store, conn, onShutdown }) {
     } catch {
       info = null; // нет связи — покажем то, что известно клиенту
     }
-    if (id === seq && !panel.hidden) paint(info);
+    let errs = [];
+    try {
+      const r = await conn.send("debug.errors");
+      errs = (r && r.items) || [];
+    } catch {
+      errs = [];
+    }
+    if (id === seq && !panel.hidden) {
+      paint(info);
+      if (info && info.log_dir) logDir = info.log_dir;
+      logBtn.disabled = !logDir;
+      paintErrors(mergeErrors(errs, pageErrors));
+    }
   }
   function stop() {
     clearInterval(timer);
@@ -188,6 +251,7 @@ export function buildDebugPanel({ store, conn, onShutdown }) {
     stop();
     if (!panel.hidden) {
       paint(null);
+      paintErrors(mergeErrors([], pageErrors));
       if (panel.scrollIntoView) panel.scrollIntoView({ block: "nearest" });
       refresh();
       timer = setInterval(refresh, 2000);
@@ -221,8 +285,6 @@ export function createShutdown({ conn, overlayRoot = document.getElementById("ov
   };
 }
 
-export const HELP_SERVICE_NOTE = "Отладка и выключение — в Настройках";
-
 export function createHelp({ overlayRoot = document.getElementById("overlay-root") } = {}) {
   let opened = false;
 
@@ -241,7 +303,6 @@ export function createHelp({ overlayRoot = document.getElementById("overlay-root
         s.appendChild(ul);
         body.appendChild(s);
       }
-      body.appendChild(el("p", "help-note", HELP_SERVICE_NOTE));
       dialog.appendChild(body);
 
       const row = el("div", "modal-buttons help-buttons");

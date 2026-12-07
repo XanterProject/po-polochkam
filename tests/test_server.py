@@ -241,6 +241,36 @@ def test_scan_apply_and_shell(make_client, shell, tmp_path):
             ws.__exit__(None, None, None)
 
 
+def test_removed_source_leaves_no_records_after_apply(make_client, shell, tmp_path):
+    """Применить (остаток уезжает в «Не распределённое») -> убрать источник: записей этого источника нет."""
+    src = tmp_path / "src"
+    dest = tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    (src / "b.txt").write_text("y", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            set_paths(ws, 1, sources=[str(src)], destination=str(dest))
+            snap = recv_type(ws, "snapshot")
+            while len(snap["files"]) < 2:
+                ws.send_json({"type": "scan.now"})
+                snap = recv_type(ws, "snapshot")
+            ws.send_json({"type": "apply.run", "req": 9, "token": preview_token(ws)})
+            res = recv_type(ws, "apply_result")
+            assert res["failed"] == []
+            recv_type(ws, "snapshot")
+            assert (dest / "Не распределённое" / "a.txt").exists()
+            set_paths(ws, 3, sources=[])
+            conn = c.app.state.hub.conn
+            rows = [r[0] for r in conn.execute("SELECT source_root FROM files")]
+            assert str(src) not in rows
+            assert all(r != str(src) for r in rows)
+        finally:
+            ws.__exit__(None, None, None)
+
+
 # ---------- ревью: доп. сценарии ----------
 
 import threading
@@ -2096,5 +2126,16 @@ def test_apply_failures_go_to_error_log(make_client, monkeypatch, tmp_path):
             items = recv_type(ws, "debug.errors")["items"]
             assert items[0]["source"] == "применение" and items[0]["message"] == "занято"
             assert items[0]["path"] == r"C:\s\a.txt"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_debug_reveal_log_opens_log_dir(make_client, shell):
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "debug.reveal_log", "req": 4})
+            assert recv_type(ws, "ack")["req"] == 4
+            assert shell.calls[-1] == ("reveal", c.app.state.hub.log_dir)
         finally:
             ws.__exit__(None, None, None)

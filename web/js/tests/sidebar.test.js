@@ -1,7 +1,7 @@
 import { test, assertEq } from "./harness.js";
 import { createStore } from "../store.js";
 import { createSelection } from "../selection.js";
-import { createSidebar, visibleRange, filesWord, itemsWord, ROW_H } from "../sidebar.js";
+import { createSidebar, visibleRange, filesWord, itemsWord, ROW_H, rootLabel } from "../sidebar.js";
 
 const SRC = "C:\\src";
 const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -263,3 +263,12 @@ test("converted folder is hidden in the tree until it gets an unplaced child", a
   assertEq(t.names(), [SRC, "Обычная", "Преобразована"]);
   t.done();
 });
+
+test("sidebar: rootLabel подписывает «Не распределённое» назначения", () => {
+  assertEq(rootLabel("D:\\out\\Не распределённое", "D:\\out"), "Не распределённое (в назначении)");
+  assertEq(rootLabel("d:\\OUT\\не распределённое", "D:\\out\\"), "Не распределённое (в назначении)");
+  assertEq(rootLabel("C:\\src", "D:\\out"), "C:\\src");
+  assertEq(rootLabel("D:\\out\\Другое", "D:\\out"), "D:\\out\\Другое");
+  assertEq(rootLabel("D:\\out\\Не распределённое", ""), "D:\\out\\Не распределённое");
+});
+

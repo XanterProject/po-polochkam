@@ -665,6 +665,13 @@ class Hub:
                     "pending_run": None if pend is None else {"run_id": pend[0], "remaining": pend[1]}})
             if t == "debug.errors":
                 return await self.send(ws, {"type": "debug.errors", "req": req, "items": self.errors.items()})
+            if t == "debug.reveal_log":
+                try:
+                    os.makedirs(self.log_dir, exist_ok=True)
+                    await asyncio.to_thread(self.shell.reveal, self.log_dir)
+                except Exception as e:  # noqa: BLE001
+                    return await err(f"Не удалось выполнить действие: {e}")
+                return await ack()
             if t == "shell.dirsize.cancel":  # окно свойств закрыли: обход папки больше не нужен
                 self.cancel_dirsize(ws)
                 return await ack()

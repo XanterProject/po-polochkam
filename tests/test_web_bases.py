@@ -14,10 +14,16 @@ from make_fake_share import make
 from sorter import main as main_module
 from sorter.server import create_app
 from test_web import EDGE, WEB_DIR, _click, _free_port, _wait, cdp_page  # noqa: F401  (cdp_page — фикстура)
-from test_web_apply import PickShell, _expand, _file_ids, _gid, _press, _send, _settle, _setup_sources, _tree
+from test_web_apply import PickShell, _expand, _file_ids, _gid, _press as _press_at, _send, _settle, _setup_sources, _tree
 from test_web_menus import _click_el, _modal
 
 pytestmark = pytest.mark.skipif(not os.path.exists(EDGE), reason="Edge не найден")
+
+
+def _press(cdp, selector):
+    """Окно настроек прокручивается: кнопку сначала показываем."""
+    cdp.eval(f"(() => {{ const e = document.querySelector({json.dumps(selector)}); if (e) e.scrollIntoView({{ block: 'center' }}); }})()")
+    _press_at(cdp, selector)
 
 
 @contextlib.contextmanager

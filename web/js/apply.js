@@ -185,15 +185,7 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
   const status = el("span", "scan-status");
   status.setAttribute("aria-live", "polite");
   const nowBtn = button("scan-now", "Обновить сейчас");
-  const label = el("label", "scan-interval");
-  label.append("Обновлять каждые ");
-  const input = el("input", "scan-interval-input");
-  input.type = "number";
-  input.min = "1";
-  input.max = "120";
-  input.step = "1";
-  label.append(input, " мин");
-  scanEl.append(status, nowBtn, label);
+  scanEl.append(status, nowBtn);
 
   let lastScanAt = null;
   let wasRunning = !!store.scan().running;
@@ -241,9 +233,6 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
         ? "Обновлено в " + lastScanAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
         : "";
     nowBtn.disabled = blocked();
-    if (document.activeElement !== input && st.scan_interval_min !== undefined) {
-      input.value = String(st.scan_interval_min);
-    }
   }
 
   // ----- источники / назначение -----
@@ -463,21 +452,6 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
   destBtn.addEventListener("click", pickDest);
   applyBtn.addEventListener("click", startApply);
   nowBtn.addEventListener("click", () => conn.send("scan.now").catch(fail));
-  input.addEventListener("change", () => {
-    const cur = store.settings().scan_interval_min;
-    const v = clampInterval(input.value);
-    if (v === null) {
-      input.value = String(cur ?? "");
-      return;
-    }
-    input.value = String(v);
-    if (v !== cur) {
-      conn.send("settings.set", { scan_interval_min: v }).catch((e) => {
-        input.value = String(store.settings().scan_interval_min ?? "");
-        fail(e);
-      });
-    }
-  });
 
   store.subscribe(render);
   render();

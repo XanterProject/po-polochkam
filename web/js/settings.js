@@ -1,6 +1,7 @@
 // Окно настроек (кнопка «Настройки»): оформление, поведение, сервис; внизу — копирайт и версия.
 import { openCustom, confirm } from "./modal.js";
-import { getPrefs, setPrefs } from "./prefs.js";
+import { getPrefs, setPrefs, FONT_SCALES } from "./prefs.js";
+import { clampInterval } from "./apply.js";
 import { buildDebugPanel, createShutdown } from "./help.js";
 import { buildBasesSection } from "./bases.js";
 import { showToast } from "./toast.js";
@@ -36,6 +37,7 @@ export function createSettings({ conn, store, overlayRoot = document.getElementB
     if (opened) return;
     opened = true;
     let debug = null;
+    let unsub = null;
     await openCustom((dialog, finish) => {
       dialog.classList.add("wide", "settings");
       dialog.appendChild(el("div", "help-title", "Настройки"));
@@ -64,12 +66,54 @@ export function createSettings({ conn, store, overlayRoot = document.getElementB
         themes.appendChild(l);
       }
       look.appendChild(themes);
+      const fontRow = el("label", "settings-font");
+      fontRow.appendChild(el("span", "", "Размер шрифта"));
+      const fontSel = el("select", "settings-font-select");
+      for (const v of FONT_SCALES) {
+        const o = el("option", "", v + " %");
+        o.value = String(v);
+        fontSel.appendChild(o);
+      }
+      fontSel.value = String(prefs.fontScale);
+      fontSel.addEventListener("change", () => setPrefs({ fontScale: Number(fontSel.value) }));
+      fontRow.appendChild(fontSel);
+      look.appendChild(fontRow);
 
       const beh = section("Поведение");
       beh.appendChild(checkbox("settings-random-color", "Случайный цвет новой группы", prefs.randomGroupColor,
         (v) => setPrefs({ randomGroupColor: v })));
       beh.appendChild(checkbox("settings-auto-convert", "Преобразовывать папку при переносе на поле", prefs.autoConvert,
         (v) => setPrefs({ autoConvert: v })));
+      const ivLabel = el("label", "scan-interval");
+      ivLabel.append("Обновлять каждые ");
+      const iv = el("input", "scan-interval-input");
+      iv.type = "number";
+      iv.min = "1";
+      iv.max = "120";
+      iv.step = "1";
+      ivLabel.append(iv, " мин");
+      const showInterval = () => {
+        const cur = store.settings().scan_interval_min;
+        if (document.activeElement !== iv && cur !== undefined) iv.value = String(cur);
+      };
+      showInterval();
+      iv.addEventListener("change", () => {
+        const cur = store.settings().scan_interval_min;
+        const v = clampInterval(iv.value);
+        if (v === null) {
+          iv.value = String(cur ?? "");
+          return;
+        }
+        iv.value = String(v);
+        if (v !== cur) {
+          conn.send("settings.set", { scan_interval_min: v }).catch((e) => {
+            iv.value = String(store.settings().scan_interval_min ?? "");
+            showToast(e && e.message ? e.message : String(e), overlayRoot, 6000, "error");
+          });
+        }
+      });
+      unsub = store.subscribe(showInterval);
+      beh.appendChild(ivLabel);
 
       const basesSec = section("Базы");
       const bases = buildBasesSection({ conn, confirm, toast: (m) => showToast(m, overlayRoot, 6000, "error") });
@@ -100,6 +144,7 @@ export function createSettings({ conn, store, overlayRoot = document.getElementB
       return { ok: () => finish(true), focus: close };
     }, true);
     if (debug) debug.stop();
+    if (typeof unsub === "function") unsub();
     opened = false;
   }
 
