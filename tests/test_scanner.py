@@ -1073,7 +1073,7 @@ def test_scan_collects_unreadable_dir_errors(tmp_tree, conn, monkeypatch):
     real = scanner_module.os.scandir
 
     def fake(p):
-        if os.path.basename(str(p).rstrip("\/")) == "sub":
+        if os.path.basename(str(p).rstrip("\\/")) == "sub":
             raise PermissionError(13, "Отказано в доступе")
         return real(p)
 

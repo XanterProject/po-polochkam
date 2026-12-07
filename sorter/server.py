@@ -438,10 +438,12 @@ class Hub:
         if self.conn.execute("SELECT 1 FROM files WHERE id=?", (file_id,)).fetchone() is None:
             return await err("Файл не найден")
 
+        errs: list[tuple[str, str]] = []
+
         def work():
             conn = db.connect(self.db_path)
             try:
-                return scanner.expand(conn, file_id)
+                return scanner.expand(conn, file_id, errs)
             finally:
                 conn.close()
 
@@ -453,7 +455,15 @@ class Hub:
             try:
                 ids = await asyncio.to_thread(work)
             except (ValueError, OSError) as e:
+                try:
+                    path = self._file_path(file_id)
+                except Exception:  # noqa: BLE001
+                    path = None
+                self.errors.add("скан", str(e), path)
                 return await err(str(e))
+            finally:
+                for path, reason in errs:
+                    self.errors.add("скан", reason, path)
         await self.send(ws, {"type": "ack", "req": req})
         await self.broadcast(self._patch({"files": self.state.file_dicts(list(ids) + [file_id])}))
 

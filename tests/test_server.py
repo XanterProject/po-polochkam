@@ -2020,9 +2020,12 @@ def test_debug_errors_ws_after_scan(make_client, monkeypatch, tmp_path):
         try:
             set_paths(ws, 1, sources=[str(src)])
             snap = recv_type(ws, "snapshot")
-            while not snap["files"]:
+            for _ in range(50):
+                if snap["files"]:
+                    break
                 ws.send_json({"type": "scan.now"})
                 snap = recv_type(ws, "snapshot")
+            assert snap["files"]
             ws.send_json({"type": "debug.errors", "req": 5})
             m = recv_type(ws, "debug.errors")
             assert m["req"] == 5
@@ -2030,5 +2033,68 @@ def test_debug_errors_ws_after_scan(make_client, monkeypatch, tmp_path):
             assert it and it[0]["path"].endswith("bad") and "Отказано" in it[0]["message"]
             ws.send_json({"type": "debug.info", "req": 6})
             assert recv_type(ws, "debug")["log_dir"]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_expand_errors_go_to_error_log(make_client, monkeypatch, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        ws, _ = connect(c)
+        try:
+            shutil.rmtree(src / "Папка")
+            ws.send_json({"type": "tree.expand", "req": 2, "file_id": folder["id"]})
+            recv_type(ws, "error")
+            ws.send_json({"type": "debug.errors", "req": 3})
+            items = recv_type(ws, "debug.errors")["items"]
+            assert items[0]["source"] == "скан" and items[0]["path"] == folder["path"]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_expand_entry_failures_go_to_error_log(make_client, monkeypatch, tmp_path):
+    with make_client() as c:
+        src, hub, folder = _tree_setup(c, tmp_path)
+        orig = scanner._list_level
+
+        def fake(d, skip, failed, tick, errors=None):
+            if errors is not None:
+                errors.append((d + "\\in.txt", "Отказано"))
+            return orig(d, skip, failed, tick, errors)
+
+        monkeypatch.setattr(scanner, "_list_level", fake)
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "tree.expand", "req": 2, "file_id": folder["id"]})
+            recv_type(ws, "ack")
+            ws.send_json({"type": "debug.errors", "req": 3})
+            items = recv_type(ws, "debug.errors")["items"]
+            assert any(i["source"] == "скан" and i["message"] == "Отказано" for i in items)
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_apply_failures_go_to_error_log(make_client, monkeypatch, tmp_path):
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    dest.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            fid, gid = _setup_one_file(ws, src, dest)
+            ws.send_json({"type": "files.assign", "file_ids": [fid], "group_id": gid})
+            recv_type(ws, "patch")
+
+            def fake_execute(conn, run_id, fs, **k):
+                return applier.ApplyResult(done=0, failed=[{"src": r"C:\s\a.txt", "dst": r"C:\d\a.txt", "error": "занято"}])
+
+            monkeypatch.setattr(applier, "execute", fake_execute)
+            ws.send_json({"type": "apply.run", "req": 8, "token": preview_token(ws)})
+            recv_type(ws, "apply_result")
+            ws.send_json({"type": "debug.errors", "req": 9})
+            items = recv_type(ws, "debug.errors")["items"]
+            assert items[0]["source"] == "применение" and items[0]["message"] == "занято"
+            assert items[0]["path"] == r"C:\s\a.txt"
         finally:
             ws.__exit__(None, None, None)

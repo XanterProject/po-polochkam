@@ -536,7 +536,7 @@ def _level_gone(e: OSError, lv: _Level, gone: set[str]) -> bool:
 
 
 
-def expand(conn, item_id: int) -> list[int]:
+def expand(conn, item_id: int, errors: list[tuple[str, str]] | None = None) -> list[int]:
     """Читает первый уровень папки-элемента, ставит loaded=1.
 
     Возвращает id детей папки (parent_id == item_id после записи): новых и уже известных.
@@ -551,7 +551,7 @@ def expand(conn, item_id: int) -> list[int]:
     skip = _skip_for(_key(dest) if dest else None)
     failed: list[str] = []
     try:
-        entries = _list_level(row["path"], skip, failed, lambda: None)
+        entries = _list_level(row["path"], skip, failed, lambda: None, errors)
     except OSError as e:
         reason = e.strerror or str(e)
         raise OSError(f"Не удалось открыть папку: {reason}") from e

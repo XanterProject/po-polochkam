@@ -16,6 +16,10 @@ class ErrorLog:
         item = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
                 "source": source, "message": message, "path": path}
         with self._lock:
+            for old in self._items:  # повтор: не плодим дубли, а поднимаем наверх
+                if (old["source"], old["message"], old["path"]) == (source, message, path):
+                    self._items.remove(old)
+                    break
             self._items.append(item)
 
     def items(self) -> list[dict]:
@@ -33,6 +37,10 @@ class _Handler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            self._errors.add("сервер", record.getMessage())
+            msg = record.getMessage()
+            if record.exc_info and record.exc_info[1] is not None:
+                e = record.exc_info[1]
+                msg += f": {type(e).__name__}: {e}"
+            self._errors.add("сервер", msg)
         except Exception:  # noqa: BLE001 — логирование не должно ронять вызывающего
             self.handleError(record)
