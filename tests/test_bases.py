@@ -413,7 +413,7 @@ def test_current_json_atomic(tmp_path, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(bases_mod.os, "replace", boom)
-    with pytest.raises(OSError):
+    with pytest.raises((OSError, RuntimeError)):
         s.new_base()
     monkeypatch.undo()
     assert open(cj, encoding="utf-8").read() == raw
@@ -634,3 +634,39 @@ def test_app_settings_read_does_not_write(tmp_path, monkeypatch):
     (tmp_path / "app.json").write_text("{broken", "utf-8")
     assert s.app_settings()["scan_interval_min"] == DEFAULT_SETTINGS["scan_interval_min"]
     assert (tmp_path / "app.json").read_text("utf-8") == "{broken"
+
+
+def _fail_retired_write(monkeypatch):
+    real = bases_mod._write_json_atomic
+
+    def fake(path, data):
+        if os.path.basename(path) == bases_mod.RETIRED_FILE:
+            raise OSError("диск недоступен")
+        return real(path, data)
+
+    monkeypatch.setattr(bases_mod, "_write_json_atomic", fake)
+
+
+def test_new_base_aborts_when_retired_mark_fails(tmp_path, monkeypatch):
+    """Без метки ухода прежняя база могла бы удалиться ротацией раньше времени: сброс прерывается."""
+    store = BaseStore(str(tmp_path))
+    store.adopt_legacy()
+    old = store.current_id()
+    before = set(os.listdir(store.bases_dir()))
+    _fail_retired_write(monkeypatch)
+    with pytest.raises(RuntimeError):
+        store.new_base()
+    assert store.current_id() == old
+    assert set(os.listdir(store.bases_dir())) == before
+
+
+def test_switch_aborts_when_retired_mark_fails(tmp_path, monkeypatch):
+    store = BaseStore(str(tmp_path))
+    store.adopt_legacy()
+    first = store.current_id()
+    store.new_base()
+    second = store.current_id()
+    _fail_retired_write(monkeypatch)
+    with pytest.raises(RuntimeError):
+        store.switch(first)
+    assert store.current_id() == second

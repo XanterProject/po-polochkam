@@ -226,11 +226,13 @@ class BaseStore:
         latest = max((self._retired_at(i) for i in self._all_ids()), default=None)
         if latest is not None and now.strftime(_RETIRED_FMT) <= latest:
             now = datetime.strptime(latest, _RETIRED_FMT) + timedelta(microseconds=1)
+        # Без этой метки база при ротации считалась бы покинутой давно и могла бы удалиться
+        # раньше других, поэтому сбой записи прерывает сброс/переключение целиком.
         try:
             _write_json_atomic(os.path.join(self._base_dir(base_id), RETIRED_FILE),
                                {"retired": now.strftime(_RETIRED_FMT)})
         except OSError as e:
-            log.warning("Не удалось записать время ухода базы %s: %s", base_id, e)
+            raise RuntimeError(f"Не удалось записать время ухода базы {base_id}: {e}") from e
 
     def _version_ids(self) -> list[str]:
         """Старые версии (без текущей), покинувшие текущую позже — первыми."""
