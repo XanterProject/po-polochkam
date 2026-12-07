@@ -1,8 +1,9 @@
-// Настройки интерфейса в localStorage["sorter.prefs"]: {theme, randomGroupColor, autoConvert}.
+// Настройки интерфейса в localStorage["sorter.prefs"]: {theme, randomGroupColor, autoConvert, fontScale}.
 import { COLORS } from "./modal.js";
 
 export const PREFS_KEY = "sorter.prefs";
-export const DEFAULT_PREFS = { theme: "dark", randomGroupColor: false, autoConvert: false };
+export const DEFAULT_PREFS = { theme: "dark", randomGroupColor: false, autoConvert: false, fontScale: 100 };
+export const FONT_SCALES = [90, 100, 115, 130];
 
 const subs = new Set();
 
@@ -20,6 +21,7 @@ function clean(raw) {
     theme: o.theme === "light" || o.theme === "dark" ? o.theme : DEFAULT_PREFS.theme,
     randomGroupColor: typeof o.randomGroupColor === "boolean" ? o.randomGroupColor : DEFAULT_PREFS.randomGroupColor,
     autoConvert: typeof o.autoConvert === "boolean" ? o.autoConvert : DEFAULT_PREFS.autoConvert,
+    fontScale: FONT_SCALES.includes(o.fontScale) ? o.fontScale : DEFAULT_PREFS.fontScale,
   };
 }
 

@@ -10,7 +10,7 @@ import { createTagsBar, attachChipDetach } from "./tagsbar.js";
 import { createQuiz } from "./quiz.js";
 import { createApply } from "./apply.js";
 import { createProps } from "./props.js";
-import { createHelp } from "./help.js";
+import { createHelp, addPageError } from "./help.js";
 import { createSettings } from "./settings.js";
 import { getPrefs, onPrefs, migrateTheme } from "./prefs.js";
 import { blockNativeDrag } from "./nativedrag.js";
@@ -31,15 +31,28 @@ function clearFatal() {
   if (el) el.remove();
 }
 
-window.addEventListener("error", (e) => showFatal("Ошибка: " + (e.message || e.error)));
-window.addEventListener("unhandledrejection", (e) =>
-  showFatal("Ошибка: " + (e.reason && e.reason.message ? e.reason.message : e.reason)));
+window.addEventListener("error", (e) => {
+  addPageError(e.message || String(e.error), e.filename ? `${e.filename}:${e.lineno || 0}` : null);
+  showFatal("Ошибка: " + (e.message || e.error));
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const text = e.reason && e.reason.message ? e.reason.message : String(e.reason);
+  addPageError(text);
+  showFatal("Ошибка: " + text);
+});
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
 }
+function applyFont(scale) {
+  document.documentElement.style.setProperty("--fs", String(scale / 100));
+}
 applyTheme(getPrefs().theme);
-onPrefs((p) => applyTheme(p.theme));
+applyFont(getPrefs().fontScale);
+onPrefs((p) => {
+  applyTheme(p.theme);
+  applyFont(p.fontScale);
+});
 
 const store = createStore();
 const conn = connect();
@@ -106,6 +119,8 @@ conn.on("scan_progress", (m) => store.setScan({ running: m.running, scanned: m.s
 conn.on("close", () => {
   showFatal(everConnected ? "Соединение потеряно, переподключаюсь…" : "Не удалось подключиться к серверу");
 });
+// сервер сменил базу (сброс, переключение, откат) и разослал reload: состояние страницы устарело, грузим заново
+conn.on("reload", () => location.reload());
 conn.on("fatal", (m) => showFatal("Ошибка: " + m.message));
 
 store.subscribe(() => {

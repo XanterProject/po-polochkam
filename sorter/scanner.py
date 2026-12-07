@@ -43,6 +43,7 @@ class ScanResult:
     relinked: list[int] = field(default_factory=list)
     updated: list[int] = field(default_factory=list)
     skipped_removals: int = 0  # сработал тормоз: столько записей НЕ удалено
+    errors: list[tuple[str, str]] = field(default_factory=list)  # (путь, причина): не удалось прочитать
 
 
 def _key(path: str) -> str:
@@ -95,7 +96,8 @@ def _system_name(name: str) -> bool:
 
 
 def _list_level(d: str, skip: Callable[[str], bool], failed: list[str],
-                tick: Callable[[], None]) -> list[_Entry]:
+                tick: Callable[[], None],
+                errors: list[tuple[str, str]] | None = None) -> list[_Entry]:
     """Первый уровень папки d. OSError при чтении самой папки пробрасывается.
     Элементы, о которых не удалось узнать, — в failed (их записи не трогаем)."""
     with os.scandir(_long(d)) as it:
@@ -114,6 +116,8 @@ def _list_level(d: str, skip: Callable[[str], bool], failed: list[str],
         except OSError as err:
             log.warning("Не удалось получить сведения %s: %s", path, err)
             failed.append(_key(path))  # не знаем, что это: запись не трогаем
+            if errors is not None:
+                errors.append((path, err.strerror or str(err)))
             continue
         if not e.is_file(follow_symlinks=False):
             continue  # ссылки и прочее не берём
@@ -289,6 +293,7 @@ def scan(conn, sources: list[str], destination: str | None,
     read_ok: dict[str, _Level] = {}  # уровни, прочитанные полностью
     gone: set[str] = set()           # уровни, чьё исчезновение подтверждено
     failed: list[str] = []           # ключи, под которыми записи не трогаем
+    errors: list[tuple[str, str]] = []  # (путь, причина) для панели «Отладка»
     level_by_key: dict[str, _Level] = {}
 
     def read_level(lv: _Level, entries: list[_Entry] | None = None) -> None:
@@ -298,7 +303,7 @@ def scan(conn, sources: list[str], destination: str | None,
             return
         if entries is None:
             try:
-                entries = _list_level(lv.path, skip, failed, tick)
+                entries = _list_level(lv.path, skip, failed, tick, errors)
             except OSError as e:
                 if _level_gone(e, lv, gone):
                     log.info("Папка исчезла %s", lv.path)
@@ -308,6 +313,7 @@ def scan(conn, sources: list[str], destination: str | None,
                     # (возможно, не примонтирована шара) — записи под ней не трогаем
                     log.warning("Не удалось прочитать папку %s: %s", lv.path, e)
                     failed.append(lk)
+                    errors.append((lv.path, e.strerror or str(e)))
                 return
         read_ok[lk] = lv
         for en in entries:
@@ -387,7 +393,7 @@ def scan(conn, sources: list[str], destination: str | None,
         return parent in read_ok or parent in gone
 
     outside = _OutsideChecker()
-    result = ScanResult()
+    result = ScanResult(errors=errors)
     with conn:  # одна транзакция: при ошибке откат, БД не меняется
         for fid, old, new, old_rel, new_rel in dir_relinks:
             name = ntpath.basename(new)
@@ -530,7 +536,7 @@ def _level_gone(e: OSError, lv: _Level, gone: set[str]) -> bool:
 
 
 
-def expand(conn, item_id: int) -> list[int]:
+def expand(conn, item_id: int, errors: list[tuple[str, str]] | None = None) -> list[int]:
     """Читает первый уровень папки-элемента, ставит loaded=1.
 
     Возвращает id детей папки (parent_id == item_id после записи): новых и уже известных.
@@ -545,7 +551,7 @@ def expand(conn, item_id: int) -> list[int]:
     skip = _skip_for(_key(dest) if dest else None)
     failed: list[str] = []
     try:
-        entries = _list_level(row["path"], skip, failed, lambda: None)
+        entries = _list_level(row["path"], skip, failed, lambda: None, errors)
     except OSError as e:
         reason = e.strerror or str(e)
         raise OSError(f"Не удалось открыть папку: {reason}") from e

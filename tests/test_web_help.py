@@ -177,7 +177,7 @@ def test_help_sections_without_debug(page):
         "Полотно", "Панель и дерево", "Выделение", "Перетаскивание", "Меню и клавиши", "Теги", "Опрос", "Применить"]
     body = cdp.eval("document.querySelector('.help-body').textContent")
     assert "опустевшая папка удаляется" in body and "нераскрытая папка" in body and "Esc" in body
-    assert cdp.eval("document.querySelector('.help-note').textContent") == "Отладка и выключение — в Настройках"
+    assert not cdp.eval("!!document.querySelector('.help-note')")
     assert not cdp.eval("!!document.querySelector('.help-debug, .help-debug-btn, .help-shutdown')")
     _esc_modal(cdp)
     assert not cdp.errors, cdp.errors

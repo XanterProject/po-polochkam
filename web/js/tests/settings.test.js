@@ -27,7 +27,7 @@ function mk(answers = {}) {
     isReady: () => true,
     stop: () => stopped++,
   };
-  const store = { serverVersion: () => "1.1.0", files: () => [1, 2, 3], unsortedVisibleCount: () => 1, scan: () => ({ running: false, scanned: 0 }) };
+  const store = { settings: () => ({ scan_interval_min: 10 }), subscribe: () => () => {}, serverVersion: () => "1.1.0", files: () => [1, 2, 3], unsortedVisibleCount: () => 1, scan: () => ({ running: false, scanned: 0 }) };
   const help = createSettings({ store, conn, overlayRoot: root });
   return { help, log, root, stopped: () => stopped, done: () => root.remove() };
 }
@@ -49,7 +49,7 @@ test("settings: окно, панель «Отладка» запрашивает
   q(".help-debug-btn").click();
   assertEq(q(".help-debug").hidden, false);
   await until(() => nb(q(".help-debug-grid").textContent).includes("Версия схемы БД2"), "данные");
-  assertEq(t.log, ["debug.info"]);
+  assertEq(t.log, ["bases.list", "debug.info", "debug.errors"]); // раздел «Базы» запрашивает список при открытии
   q(".help-debug-btn").click(); // свернуть
   assertEq(q(".help-debug").hidden, true);
   q(".settings-close").click();
@@ -106,9 +106,29 @@ test("settings: копирайт, тема и переключатели пиш�
   assertEq(getPrefs().theme, "light");
   q(".settings-random-color").click();
   q(".settings-auto-convert").click();
-  assertEq(getPrefs(), { theme: "light", randomGroupColor: true, autoConvert: true });
+  assertEq(getPrefs(), { theme: "light", randomGroupColor: true, autoConvert: true, fontScale: 100 });
   q(".settings-close").click();
   await p;
   localStorage.removeItem(PREFS_KEY);
+  t.done();
+});
+
+test("settings: интервал скана — в «Поведении», ввод шлёт settings.set", async () => {
+  const sent = [];
+  const t = mk({ "settings.set": (p) => { sent.push(p); return Promise.resolve({ type: "ack" }); } });
+  const p = t.help.open();
+  await until(() => q(".modal.settings"), "настройки");
+  const iv = q(".scan-interval-input");
+  assertEq(iv.value, "10");
+  iv.value = "500";
+  iv.dispatchEvent(new Event("change"));
+  assertEq(iv.value, "120");
+  assertEq(sent, [{ scan_interval_min: 120 }]);
+  iv.value = "abc";
+  iv.dispatchEvent(new Event("change"));
+  assertEq(iv.value, "10");
+  assertEq(sent.length, 1);
+  q(".settings-close").click();
+  await p;
   t.done();
 });

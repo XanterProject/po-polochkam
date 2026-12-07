@@ -129,7 +129,8 @@ export function confirm(text, { danger = false, okLabel = danger ? "Подтве
 }
 
 // -> Promise<string|null> (null — отмена). select: [start, end] — что выделить в поле (по умолчанию всё).
-export function prompt(text, value = "", { select = null } = {}) {
+// validate(value) -> Promise<string|null>: строка — ошибка под полем (окно остаётся), null — закрыть с результатом.
+export function prompt(text, value = "", { select = null, validate = null } = {}) {
   return openModal((dialog, finish) => {
     textBlock(dialog, text);
     const input = document.createElement("input");
@@ -138,8 +139,36 @@ export function prompt(text, value = "", { select = null } = {}) {
     input.value = value ?? "";
     input.setAttribute("aria-label", String(text));
     dialog.appendChild(input);
+    const err = document.createElement("div");
+    err.className = "modal-error";
+    err.setAttribute("role", "alert");
+    err.hidden = true;
+    dialog.appendChild(err);
     const { ok } = buttons(dialog, finish, { okLabel: "OK", cancelValue: null });
-    ok.addEventListener("click", () => finish(input.value));
+    let busy = false;
+    const submit = async () => {
+      if (!validate) return finish(input.value);
+      if (busy) return;
+      busy = true;
+      ok.disabled = true;
+      let msg = null;
+      try {
+        msg = await validate(input.value);
+      } catch (e) {
+        msg = e && e.message ? e.message : String(e);
+      }
+      busy = false;
+      ok.disabled = false;
+      if (msg) {
+        err.textContent = msg;
+        err.hidden = false;
+        input.focus();
+      } else {
+        finish(input.value);
+      }
+    };
+    input.addEventListener("input", () => { err.hidden = true; });
+    ok.addEventListener("click", submit);
     const pick = () => {
       if (select) input.setSelectionRange(select[0], select[1]);
       else if (input.select) input.select();
@@ -148,7 +177,7 @@ export function prompt(text, value = "", { select = null } = {}) {
     // если браузер переставит курсор в конец
     input.addEventListener("focus", pick, { once: true });
     setTimeout(pick, 0);
-    return { ok: () => finish(input.value), focus: input };
+    return { ok: submit, focus: input };
   }, null);
 }
 

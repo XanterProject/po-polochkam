@@ -1065,3 +1065,20 @@ def test_relinked_dir_keeps_its_system_file_records(tmp_tree, conn):
     r = scan(conn, [src], None)
     assert sid in r.relinked and r.removed == [] and r.added == []
     assert item(conn, "desktop.ini")["id"] == ini
+
+
+def test_scan_collects_unreadable_dir_errors(tmp_tree, conn, monkeypatch):
+    scan(conn, [tmp_tree["src"]], None)
+    expand_name(conn, "sub")
+    real = scanner_module.os.scandir
+
+    def fake(p):
+        if os.path.basename(str(p).rstrip("\\/")) == "sub":
+            raise PermissionError(13, "Отказано в доступе")
+        return real(p)
+
+    monkeypatch.setattr(scanner_module.os, "scandir", fake)
+    r = scan(conn, [tmp_tree["src"]], None)
+    assert len(r.errors) == 1
+    path, reason = r.errors[0]
+    assert path.endswith("sub") and "Отказано" in reason

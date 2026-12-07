@@ -203,21 +203,12 @@ def test_apply_end_to_end(share, cdp_page):
 
         # ---- индикатор скана и интервал ----
         _w(cdp, "document.querySelector('.scan-status').textContent.startsWith('Обновлено в ')", "время последнего скана")
-        assert cdp.eval("document.querySelector('.scan-interval-input').value") == "10"
+        assert cdp.eval("!!document.querySelector('.scan-interval-input')") is False  # интервал — в настройках
         cdp.eval("window.__app.store.setScan({ running: true, scanned: 12500 })")
         assert cdp.eval("document.querySelector('.scan-status').textContent.replace(/\\s/g, ' ')") == "Сканирование… 12 500"
         assert cdp.eval("document.querySelector('.tb-apply').disabled && document.querySelector('.scan-now').disabled") is True
         cdp.eval("window.__app.store.setScan({ running: false, scanned: 10 })")
         assert cdp.eval("document.querySelector('.tb-apply').disabled") is False
-        cdp.eval("(() => { const i = document.querySelector('.scan-interval-input'); i.focus(); i.select(); })()")
-        _type(cdp, "500")
-        _key(cdp, "Enter")
-        _w(cdp, "window.__app.store.settings().scan_interval_min === 120", "интервал зажат до 120")
-        assert cdp.eval("document.querySelector('.scan-interval-input').value") == "120"
-        cdp.eval("(() => { const i = document.querySelector('.scan-interval-input'); i.focus(); i.select(); })()")
-        _type(cdp, "0")
-        _key(cdp, "Enter")
-        _w(cdp, "window.__app.store.settings().scan_interval_min === 1", "интервал зажат до 1")
         cdp.eval("document.activeElement.blur()")
         _settle(cdp)
 

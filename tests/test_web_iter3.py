@@ -132,14 +132,16 @@ def test_rename_via_menu_shows_new_name_and_mark_and_f2(page):
     _type(cdp, "Снимки")
     _key(cdp, "Enter")
     _w(cdp, "[...document.querySelectorAll('.vl-row .row-name')].some((n) => n.textContent === 'Снимки')", "новое имя в дереве")
-    # недопустимое имя — тост с текстом сервера, имя не меняется
+    # недопустимое имя — ошибка под полем, имя не меняется
     _right_click(cdp, *_row_pt(cdp, "Снимки"))
     _menu(cdp)
     _key(cdp, "3")
     _modal(cdp, ".modal-input")
     _type(cdp, "a:b")
     _key(cdp, "Enter")
-    _w(cdp, "!!document.querySelector('.toast')", "тост об ошибке")
+    _w(cdp, "(() => { const e = document.querySelector('.modal-backdrop.open .modal-error'); return !!e && !e.hidden; })()", "ошибка под полем")
+    _key(cdp, "Escape")
+    _w(cdp, NO_MODAL, "окно закрыто")
     assert cdp.eval(f"window.__app.store.file({_fid(cdp, 'Фото')}).new_name") == "Снимки"
     assert not cdp.errors, cdp.errors
 

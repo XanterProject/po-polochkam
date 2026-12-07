@@ -53,6 +53,10 @@ export function clampInterval(v) {
   return Math.min(120, Math.max(1, n));
 }
 
+export const RESET_TEXT = "Сбросить разметку (базу)? Копия будет сохранена.";
+export const BUSY_SCAN = "Идёт сканирование, подождите"; // как на сервере
+export const UNAVAILABLE = "Недоступно"; // сервер без баз
+const RESET_DONE_TEXT = "Готово. " + RESET_TEXT;
 export const PLAN_CHANGED = "План изменился — проверьте ещё раз";
 export const PENDING_HINT = "Сначала продолжите или отмените прерванное применение";
 export const ABANDON_TEXT = "Прерванное применение будет отменено. Уже перенесённые файлы останутся на новых местах.";
@@ -182,15 +186,7 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
   const status = el("span", "scan-status");
   status.setAttribute("aria-live", "polite");
   const nowBtn = button("scan-now", "Обновить сейчас");
-  const label = el("label", "scan-interval");
-  label.append("Обновлять каждые ");
-  const input = el("input", "scan-interval-input");
-  input.type = "number";
-  input.min = "1";
-  input.max = "120";
-  input.step = "1";
-  label.append(input, " мин");
-  scanEl.append(status, nowBtn, label);
+  scanEl.append(status, nowBtn);
 
   let lastScanAt = null;
   let wasRunning = !!store.scan().running;
@@ -238,9 +234,6 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
         ? "Обновлено в " + lastScanAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
         : "";
     nowBtn.disabled = blocked();
-    if (document.activeElement !== input && st.scan_interval_min !== undefined) {
-      input.value = String(st.scan_interval_min);
-    }
   }
 
   // ----- источники / назначение -----
@@ -399,12 +392,56 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
       w.resolve(m);
     }
   });
+  // После успешного «Применить»: предложить начать с чистой разметки. Сервер без баз — тихо ничего.
+  let resetting = false;
+  const waitScanEnd = () =>
+    new Promise((resolve) => {
+      if (!scanning()) return resolve();
+      const timer = setTimeout(done, 300000);
+      let unsub;
+      function done() {
+        clearTimeout(timer);
+        if (typeof unsub === "function") unsub();
+        resolve();
+      }
+      unsub = store.subscribe(() => {
+        if (!scanning()) done();
+      });
+    });
+  async function offerReset() {
+    if (resetting) return;
+    resetting = true;
+    try {
+      await conn.send("bases.list"); // сервер без баз («Недоступно») — вопроса нет
+      if (!(await confirm(RESET_DONE_TEXT, { okLabel: "Сбросить", cancelLabel: "Остаться" }))) {
+        resetting = false;
+        return;
+      }
+      try {
+        await conn.send("bases.reset"); // дальше придёт reload
+      } catch (e) {
+        // применение само запросило скан, он ещё идёт: ждём его конца и пробуем один раз
+        if (!e || e.message !== BUSY_SCAN) throw e;
+        toast("Сброс после окончания сканирования…");
+        await waitScanEnd();
+        await conn.send("bases.reset");
+      }
+    } catch (e) {
+      resetting = false;
+      if (e && e.message !== UNAVAILABLE) toast(e.message || String(e));
+      return;
+    }
+    resetting = false;
+  }
   conn.on("apply_result", (m) => {
     const wasMine = mine;
     mine = false;
     pendingRun = null;
     end();
-    if (wasMine) reportDialog(m);
+    if (wasMine) {
+      const clean = !m.error && !(m.failed || []).length;
+      reportDialog(m).then(() => (clean ? offerReset() : null));
+    }
     else toast(m.error ? m.error : "Применение выполнено в другой вкладке", true);
   });
   conn.on("apply_progress", (m) => {
@@ -438,21 +475,6 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
   destBtn.addEventListener("click", pickDest);
   applyBtn.addEventListener("click", startApply);
   nowBtn.addEventListener("click", () => conn.send("scan.now").catch(fail));
-  input.addEventListener("change", () => {
-    const cur = store.settings().scan_interval_min;
-    const v = clampInterval(input.value);
-    if (v === null) {
-      input.value = String(cur ?? "");
-      return;
-    }
-    input.value = String(v);
-    if (v !== cur) {
-      conn.send("settings.set", { scan_interval_min: v }).catch((e) => {
-        input.value = String(store.settings().scan_interval_min ?? "");
-        fail(e);
-      });
-    }
-  });
 
   store.subscribe(render);
   render();

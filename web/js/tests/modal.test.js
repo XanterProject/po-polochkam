@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { confirm } from "../modal.js";
+import { confirm, prompt } from "../modal.js";
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const enterOnBody = () => {
@@ -40,4 +40,27 @@ test("modal: Enter в обычном окне по-прежнему подтве
   enterOnBody();
   await tick();
   assertEq(result, true);
+});
+
+test("modal: prompt с validate — ошибка под полем, окно остаётся, потом закрывается", async () => {
+  let result = "none";
+  const calls = [];
+  prompt("Имя:", "bad", { validate: async (v) => { calls.push(v); return v === "good" ? null : "Плохое имя"; } })
+    .then((v) => (result = v));
+  await tick();
+  const dlg = () => [...document.querySelectorAll(".modal-backdrop.open")].pop();
+  dlg().querySelector(".modal-ok").click();
+  await tick();
+  assertEq(result, "none");
+  assertEq(dlg().querySelector(".modal-error").textContent, "Плохое имя");
+  assertEq(dlg().querySelector(".modal-error").hidden, false);
+  assertEq(dlg().querySelector(".modal-input").value, "bad");
+  const input = dlg().querySelector(".modal-input");
+  input.value = "good";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  assertEq(dlg().querySelector(".modal-error").hidden, true);
+  dlg().querySelector(".modal-ok").click();
+  await tick();
+  assertEq(result, "good");
+  assertEq(calls, ["bad", "good"]);
 });

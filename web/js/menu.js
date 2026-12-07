@@ -230,9 +230,21 @@ export function attachContextMenus({ store, conn, selection, canvas, canvasEl, l
     // Новое имя хранится в базе и применяется при «Применить»; у файла предвыделено имя без расширения.
     async renameItem(f) {
       const cur = displayName(f);
-      const name = await modal.prompt("Новое имя:", cur, { select: stemRange(cur, f.kind === "dir") });
-      if (name === null || !name.trim() || name.trim() === cur) return;
-      send("item.rename", { item_id: f.id, name: name.trim() });
+      let applied = false;
+      // сервер отклонил имя — ошибка под полем, окно остаётся; принял — окно закрывается
+      const validate = async (v) => {
+        const n = v.trim();
+        if (!n || n === cur) return null;
+        try {
+          await conn.send("item.rename", { item_id: f.id, name: n });
+          applied = true;
+          return null;
+        } catch (e) {
+          return e && e.message ? e.message : String(e);
+        }
+      };
+      await modal.prompt("Новое имя:", cur, { select: stemRange(cur, f.kind === "dir"), validate });
+      return applied;
     },
     // Необратимо: папка становится группой со своими файлами и в дерево не возвращается.
     convert: (f) => convertFolder({ store, conn, id: f.id, color: newGroupColor(), toast: (t) => toast(t) }),
