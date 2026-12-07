@@ -212,3 +212,63 @@ def test_dir_size_skips_junctions(tmp_path):
     if r.returncode != 0:
         pytest.skip("junction не создаётся")
     assert shell.dir_size(str(root)) == (2, 1, 0)
+
+
+class _EarlyShell:
+    """Раннее связывание: есть только CreateShortcut (без CreateShortCut)."""
+    saved = []
+
+    def CreateShortcut(self, lnk):
+        outer = self
+
+        class SC:
+            TargetPath = ""
+            WorkingDirectory = ""
+
+            def Save(self_inner):
+                outer.saved.append((lnk, self_inner.TargetPath, self_inner.WorkingDirectory))
+
+        return SC()
+
+
+def test_wscript_shell_falls_back_to_dynamic_when_ensuredispatch_fails(monkeypatch):
+    import win32com.client
+    import win32com.client.dynamic
+
+    from sorter import shell
+
+    def boom(name):
+        raise AttributeError("module 'win32com.gen_py' has no attribute 'CLSIDToClassMap'")
+
+    sentinel = object()
+    monkeypatch.setattr(win32com.client.gencache, "EnsureDispatch", boom)
+    monkeypatch.setattr(win32com.client.dynamic, "Dispatch", lambda name: sentinel)
+    assert shell._wscript_shell() is sentinel
+
+
+def test_write_lnk_uses_correct_case_with_early_bound_object(monkeypatch):
+    import win32com.client
+
+    from sorter import shell
+
+    _EarlyShell.saved = []
+    monkeypatch.setattr(win32com.client.gencache, "EnsureDispatch", lambda name: _EarlyShell())
+    shell._write_lnk("x.lnk", "C:/t")
+    assert _EarlyShell.saved == [("x.lnk", "C:/t", "C:/t")]
+
+
+def test_write_lnk_retries_once_on_dynamic_when_early_fails(monkeypatch):
+    import win32com.client
+    import win32com.client.dynamic
+
+    from sorter import shell
+
+    class Broken:
+        def CreateShortcut(self, lnk):
+            raise AttributeError("Property '<unknown>.TargetPath' can not be set")
+
+    _EarlyShell.saved = []
+    monkeypatch.setattr(win32com.client.gencache, "EnsureDispatch", lambda name: Broken())
+    monkeypatch.setattr(win32com.client.dynamic, "Dispatch", lambda name: _EarlyShell())
+    shell._write_lnk("y.lnk", "C:/u")
+    assert _EarlyShell.saved == [("y.lnk", "C:/u", "C:/u")]
