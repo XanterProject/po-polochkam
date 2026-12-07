@@ -60,20 +60,32 @@ def _com():
         pythoncom.CoUninitialize()
 
 
-def _write_lnk(lnk: str, target: str) -> None:
-    # COM-объекты живут только внутри этой функции: к CoUninitialize их уже нет
+def _wscript_shell():
+    """WScript.Shell через раннее связывание (gencache.EnsureDispatch).
+
+    Обычный win32com.client.Dispatch() на некоторых машинах (замечено на
+    "чистых" CI-раннерах без прогретого gen_py-кеша) возвращает динамический
+    COM-объект, который не может определить property-put для TargetPath у
+    результата CreateShortCut и падает с
+    `AttributeError: Property '<unknown>.TargetPath' can not be set`.
+    EnsureDispatch генерирует типизированную обёртку по библиотеке типов,
+    что даёт рабочий property-put независимо от состояния кеша.
+    """
     import win32com.client
 
-    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+    return win32com.client.gencache.EnsureDispatch("WScript.Shell")
+
+
+def _write_lnk(lnk: str, target: str) -> None:
+    # COM-объекты живут только внутри этой функции: к CoUninitialize их уже нет
+    sc = _wscript_shell().CreateShortcut(lnk)
     sc.TargetPath = target
     sc.WorkingDirectory = target
     sc.Save()
 
 
 def _read_lnk(lnk: str) -> str:
-    import win32com.client
-
-    sc = win32com.client.Dispatch("WScript.Shell").CreateShortCut(lnk)
+    sc = _wscript_shell().CreateShortcut(lnk)
     return sc.TargetPath
 
 

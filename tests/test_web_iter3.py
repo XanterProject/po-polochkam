@@ -9,7 +9,7 @@ import os
 import pytest
 
 from make_fake_share import make
-from sorter import db, scanner
+from sorter import VERSION, db, scanner
 from sorter.state import State
 from test_web import EDGE, _drag, _serve, _wait, cdp_page  # noqa: F401  (cdp_page — фикстура)
 from test_web_help import _card_pt
@@ -257,7 +257,7 @@ def test_settings_theme_persists_and_copyright(page):
     assert cdp.eval("!!document.getElementById('theme-toggle')") is False
     _open_settings(cdp)
     foot = cdp.eval("document.querySelector('.settings-footer').textContent")
-    assert "XanterProject" in foot and "1.1.0" in foot and "MIT" in foot, foot
+    assert "XanterProject" in foot and VERSION in foot and "MIT" in foot, foot
     # прижато к низу окна
     assert cdp.eval("""(() => { const d = document.querySelector('.modal.settings').getBoundingClientRect();
       const f = document.querySelector('.settings-footer').getBoundingClientRect();
