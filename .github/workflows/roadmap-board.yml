@@ -25,8 +25,12 @@ jobs:
       - name: ВРЕМЕННО — диагностика токена
         run: |
           gh --version
-          echo "---user (raw, status $?):"
-          gh api user 2>&1 || echo "gh api user exit=$?"
+          echo "---auth status:"
+          gh auth status 2>&1 || true
+          echo "---graphql user lookup:"
+          gh api graphql -f query='{ user(login:"XanterProject"){ id login } }' 2>&1 || echo "graphql exit=$?"
+          echo "---graphql viewer:"
+          gh api graphql -f query='{ viewer { login } }' 2>&1 || echo "viewer exit=$?"
           echo "---project list:"
           gh project list --owner XanterProject 2>&1 || echo "project list exit=$?"
       - name: Положить карточку в нужную колонку
