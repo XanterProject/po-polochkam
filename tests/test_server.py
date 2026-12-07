@@ -280,12 +280,17 @@ from sorter.planner import Op, Plan
 
 
 def test_scan_failure_broadcasts_error(make_client, monkeypatch):
+    connected = threading.Event()
+
     def boom(*a, **k):
+        # сбой только после подключения клиента: иначе ошибка рассылается в пустоту
+        assert connected.wait(10)
         raise RuntimeError("шара недоступна")
 
     monkeypatch.setattr(scanner, "scan", boom)
     with make_client(start_scanner=True) as c:
         ws, _ = connect(c)
+        connected.set()
         try:
             err = recv_type(ws, "error")
             assert err["message"] == "Ошибка сканирования: шара недоступна"
@@ -2139,3 +2144,14 @@ def test_debug_reveal_log_opens_log_dir(make_client, shell):
             assert shell.calls[-1] == ("reveal", c.app.state.hub.log_dir)
         finally:
             ws.__exit__(None, None, None)
+
+
+def test_real_favicon_served_as_svg(tmp_path, shell):
+    """Значок из web/ отдаётся с типом image/svg+xml, и страница на него ссылается."""
+    from sorter.main import web_dir as real_web_dir
+    app = create_app(str(tmp_path / "state.db"), real_web_dir(), shell=shell, start_scanner=False)
+    with TestClient(app, headers={"origin": ORIGIN}) as c:
+        r = c.get("/favicon.svg")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/svg+xml")
+        assert 'href="favicon.svg"' in c.get("/").text

@@ -29,7 +29,8 @@ def _free_port():
 def _serve(db_path, **kw):
     port = _free_port()  # порт нужен до create_app: по нему сервер проверяет Origin
     app = create_app(db_path, WEB_DIR, start_scanner=False, port=port, **kw)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                                timeout_graceful_shutdown=2))
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
     for _ in range(100):
@@ -57,6 +58,7 @@ def demo_url(tmp_path_factory):
     yield from _serve(str(tmp / "state.db"))
 
 
+@pytest.mark.js
 def test_js_unit_tests(base_url, cdp_page):
     # в реальном времени (не virtual-time): часть тестов ждёт таймеры и анимации
     cdp_page.call("Page.navigate", url=base_url + "/tests.html")
@@ -143,60 +145,104 @@ class Cdp:
         return r["result"].get("value")
 
 
-def _close_browser(port):
-    """Browser.close через браузерную точку DevTools: Edge сам закрывает все свои процессы."""
-    try:
-        from websockets.sync.client import connect as ws_connect
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=2) as r:
-            url = json.load(r)["webSocketDebuggerUrl"]
-        with ws_connect(url, open_timeout=3, close_timeout=1) as ws:
-            ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+class EdgeBrowser:
+    """Один headless Edge на весь прогон (быстрее, чем по процессу на тест).
+
+    Каждому тесту отдаётся новая вкладка в отдельном browser context: localStorage, cookies
+    и прочее состояние между тестами не протекают. Упавший браузер запускается заново.
+    """
+
+    def __init__(self, profile):
+        self.profile = profile
+        self.proc = None
+        self.port = None
+
+    def _start(self):
+        self.port = _free_port()
+        self.proc = subprocess.Popen(
+            [EDGE, "--headless=new", "--disable-gpu", f"--user-data-dir={self.profile}",
+             "--window-size=1600,900", f"--remote-debugging-port={self.port}", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
             try:
-                ws.recv(timeout=3)
-            except Exception:  # noqa: BLE001 — браузер мог закрыть соединение раньше ответа
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2) as r:
+                    self.browser_ws = json.load(r)["webSocketDebuggerUrl"]
+                return
+            except OSError:
+                time.sleep(0.2)
+        raise AssertionError("DevTools не ответил")
+
+    def ensure(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+
+    def _browser_call(self, method, **params):
+        from websockets.sync.client import connect as ws_connect
+        with ws_connect(self.browser_ws, max_size=None, open_timeout=10) as ws:
+            ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+            while True:
+                m = json.loads(ws.recv(timeout=30))
+                if m.get("id") == 1:
+                    if "error" in m:
+                        raise RuntimeError(m["error"])
+                    return m.get("result", {})
+
+    def new_page(self):
+        """(ws_url страницы, id контекста) для свежей вкладки в новом изолированном контексте."""
+        self.ensure()
+        try:
+            ctx = self._browser_call("Target.createBrowserContext")["browserContextId"]
+        except Exception:  # noqa: BLE001 — браузер завис или умер: перезапустить один раз
+            self.close()
+            self.ensure()
+            ctx = self._browser_call("Target.createBrowserContext")["browserContextId"]
+        tid = self._browser_call("Target.createTarget", url="about:blank", browserContextId=ctx,
+                                 width=1600, height=900)["targetId"]
+        return f"ws://127.0.0.1:{self.port}/devtools/page/{tid}", ctx
+
+    def dispose_context(self, ctx):
+        try:
+            self._browser_call("Target.disposeBrowserContext", browserContextId=ctx)
+        except Exception:  # noqa: BLE001 — браузер уже не отвечает: его снимет close()
+            pass
+
+    def close(self):
+        """Browser.close, затем снять дерево процессов Edge и убрать профиль."""
+        if self.proc is not None:
+            try:
+                self._browser_call("Browser.close")
+            except Exception:  # noqa: BLE001 — закрыл соединение раньше ответа / не отвечает
                 pass
-    except Exception:  # noqa: BLE001 — уже не отвечает: остаётся taskkill
-        pass
+            # Edge порождает дочерние процессы: terminate() родителя их не закрывает,
+            # поэтому дерево снимаем целиком, пока родитель жив
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
 
 
 @pytest.fixture
-def cdp_page(tmp_path):
-    pytest.importorskip("websockets", minversion="11")
-    port = _free_port()
-    profile = tmp_path / "edge-cdp"
-    proc = subprocess.Popen(
-        [EDGE, "--headless=new", "--disable-gpu", f"--user-data-dir={profile}", "--window-size=1600,900",
-         f"--remote-debugging-port={port}", "about:blank"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def cdp_page(edge_browser):
+    ws_url, ctx = edge_browser.new_page()
+    cdp = None
     try:
-        ws_url = None
-        for _ in range(100):
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
-                    pages = [p for p in json.load(r) if p.get("type") == "page"]
-                if pages:
-                    ws_url = pages[0]["webSocketDebuggerUrl"]
-                    break
-            except OSError:
-                pass
-            time.sleep(0.2)
-        assert ws_url, "DevTools не ответил"
         cdp = Cdp(ws_url)
         cdp.call("Runtime.enable")
         cdp.call("Log.enable")
+        # анимации не нужны: JS и CSS уважают reduced-motion; тесты анимаций включают no-preference сами
+        cdp.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
         yield cdp
-        cdp.ws.close()
     finally:
-        _close_browser(port)
-        # Edge порождает дочерние процессы: terminate() родителя их не закрывает,
-        # поэтому дерево снимаем целиком, пока родитель жив
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        shutil.rmtree(profile, ignore_errors=True)
+        if cdp is not None:
+            try:
+                cdp.call("Emulation.clearDeviceMetricsOverride")
+            except Exception:  # noqa: BLE001
+                pass
+            cdp.ws.close()
+        edge_browser.dispose_context(ctx)
 
 
 MEASURE_JS = """(async () => {

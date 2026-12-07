@@ -31,7 +31,8 @@ def run_server(root, shell):
     store = main_module.prepare_store(root)
     port = _free_port()
     app = create_app(store.db_path(), WEB_DIR, shell=shell, start_scanner=True, port=port, bases=store)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                                timeout_graceful_shutdown=2))
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
     for _ in range(100):

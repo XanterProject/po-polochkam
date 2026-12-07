@@ -60,33 +60,44 @@ def _com():
         pythoncom.CoUninitialize()
 
 
-def _wscript_shell():
-    """WScript.Shell через раннее связывание (gencache.EnsureDispatch).
+def _wscript_shell(dynamic: bool = False):
+    """WScript.Shell: сначала раннее связывание (gencache.EnsureDispatch), при любой
+    ошибке (в т. ч. повреждённый gen_py-кеш) - позднее (dynamic.Dispatch).
 
-    Обычный win32com.client.Dispatch() на некоторых машинах (замечено на
-    "чистых" CI-раннерах без прогретого gen_py-кеша) возвращает динамический
-    COM-объект, который не может определить property-put для TargetPath у
-    результата CreateShortCut и падает с
-    `AttributeError: Property '<unknown>.TargetPath' can not be set`.
-    EnsureDispatch генерирует типизированную обёртку по библиотеке типов,
-    что даёт рабочий property-put независимо от состояния кеша.
+    С dynamic=True сразу берётся позднее связывание (запасной путь при записи).
     """
     import win32com.client
+    import win32com.client.dynamic
 
-    return win32com.client.gencache.EnsureDispatch("WScript.Shell")
+    if not dynamic:
+        try:
+            return win32com.client.gencache.EnsureDispatch("WScript.Shell")
+        except Exception:
+            pass
+    return win32com.client.dynamic.Dispatch("WScript.Shell")
+
+
+def _try_both(action):
+    """Выполнить action(shell) на раннем связывании; если упало - один раз на позднем.
+    COM-объекты живут только внутри action: к CoUninitialize их уже нет."""
+    try:
+        return action(_wscript_shell())
+    except Exception:
+        return action(_wscript_shell(dynamic=True))
 
 
 def _write_lnk(lnk: str, target: str) -> None:
-    # COM-объекты живут только внутри этой функции: к CoUninitialize их уже нет
-    sc = _wscript_shell().CreateShortcut(lnk)
-    sc.TargetPath = target
-    sc.WorkingDirectory = target
-    sc.Save()
+    def action(shell):
+        sc = shell.CreateShortcut(lnk)  # регистр важен для раннего связывания
+        sc.TargetPath = target
+        sc.WorkingDirectory = target
+        sc.Save()
+
+    _try_both(action)
 
 
 def _read_lnk(lnk: str) -> str:
-    sc = _wscript_shell().CreateShortcut(lnk)
-    return sc.TargetPath
+    return _try_both(lambda shell: shell.CreateShortcut(lnk).TargetPath)
 
 
 def create_shortcut(lnk: str, target: str) -> None:
