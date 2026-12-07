@@ -42,7 +42,7 @@
 - В Диспетчере задач видны **два** процесса `pythonw.exe` (запускающий и рабочий) — так и должно быть. Если интерфейс недоступен, завершите оба процесса этой программы там же.
 - Второй экземпляр не запускается: повторный запуск просто открывает уже работающую программу.
 
-**Нашли ошибку?** [Сообщите о ней](https://github.com/XanterProject/po-polochkam/issues/new?template=bug_report.yml) (нужна учётная запись GitHub). Что запланировано дальше — в [роадмапе](https://github.com/XanterProject/po-polochkam/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap).
+**Нашли ошибку?** [Сообщите о ней](https://github.com/XanterProject/po-polochkam/issues/new?template=bug_report.yml) (нужна учётная запись GitHub). Что запланировано дальше — на [доске роадмапа](https://github.com/users/XanterProject/projects/1).
 
 ## Как пользоваться
 
