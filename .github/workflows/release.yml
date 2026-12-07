@@ -38,6 +38,9 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Проверить версию и собрать архив
+        env:
+          # Консольная кодировка раннера (cp1252) не кодирует кириллицу в print().
+          PYTHONUTF8: "1"
         run: python .github/scripts/prepare_release.py "${{ github.ref_name }}" pytest.log
 
       - name: Опубликовать релиз
