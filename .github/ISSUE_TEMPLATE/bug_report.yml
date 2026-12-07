@@ -1,0 +1,43 @@
+name: Сообщить об ошибке
+description: Что-то работает не так, как должно
+title: "Ошибка: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Отчёт **виден всем**. Прежде чем отправлять, уберите из текста и снимков экрана личные данные: имена людей и компьютеров, пути и названия файлов.
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что вы увидели и что ожидали увидеть.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия программы
+      description: Внизу окна «Настройки».
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows и браузер
+      placeholder: Windows 11, Edge
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал
+      description: "Если есть: строки из %LOCALAPPDATA%\\FileSorter\\logs\\server.log или «Отладка» в «Настройках». В журнале бывают пути к вашим файлам — замените их."
+      render: text
