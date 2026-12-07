@@ -442,3 +442,20 @@ def test_app_settings_interval_global(tmp_path):
     other.mkdir()
     s3 = _store(other)
     assert s3.app_settings() == {"scan_interval_min": DEFAULT_SETTINGS["scan_interval_min"]}
+
+
+def test_backup_name_not_reused_after_prune(tmp_path):
+    """Имя, освобождённое ротацией в ту же секунду, не переиспользуется:
+    новая копия должна быть новейшей, а не самой старой (и сразу удалённой)."""
+    store = BaseStore(str(tmp_path))
+    store.adopt_legacy()
+    cur = store.current_id()
+    made = [os.path.basename(store.backup_now(cur)) for _ in range(7)]
+    names = [b["file"] for b in store.listing()["current"]["backups"]]
+    assert len(names) == 5
+    assert names[0] == made[-1]  # последняя созданная — новейшая и на месте
+    newest = store.backup_now(cur, prune=False)
+    assert store.listing()["current"]["backups"][0]["file"] == os.path.basename(newest)
+    assert len(store.listing()["current"]["backups"]) == 6
+    store.prune_backups(cur)
+    assert len(store.listing()["current"]["backups"]) == 5

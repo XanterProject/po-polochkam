@@ -1849,3 +1849,155 @@ def test_main_running_instance_skips_store(monkeypatch, tmp_path):
     monkeypatch.setattr(main_module, "prepare_store", lambda root: pytest.fail("store prepared"))
     assert main_module.main() == 0
     assert not (tmp_path / "FileSorter").exists()
+
+
+# ---------- итерация 4: правки после ревью задачи 2 ----------
+
+
+def test_bases_restore_oldest_of_five(make_bclient, store):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            cur = store.current_id()
+            bdir = os.path.join(store.bases_dir(), cur, "backups")
+            for f in os.listdir(bdir):  # копия при запуске не нужна
+                os.remove(os.path.join(bdir, f))
+            for i in range(5):
+                _make_group(ws, f"G{i}", 10 + i)
+                # разные секунды, как в жизни: копия перед откатом окажется новейшей
+                os.replace(store.backup_now(cur), os.path.join(bdir, f"state-2020010{i + 1}-000000.db"))
+            backups = store.listing()["current"]["backups"]
+            assert len(backups) == 5
+            oldest = backups[-1]["file"]
+            assert _backup_groups(store, oldest) == ["G0"]
+            assert _ask(ws, {"type": "bases.restore", "req": 1, "file": oldest})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        ws, snap = connect(c)
+        try:
+            assert _user_groups(snap) == ["G0"]
+            after = store.listing()["current"]["backups"]
+            assert len(after) == 5
+            assert _backup_groups(store, after[0]["file"]) == ["G0", "G1", "G2", "G3", "G4"]  # копия перед откатом
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_switch_failure_when_revert_raises_still_reopens(make_bclient, store, monkeypatch):
+    first = store.current_id()
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            assert _ask(ws, {"type": "bases.reset", "req": 1})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        second_path = store.db_path()
+        ws, _ = connect(c)
+        try:
+            _make_group(ws, "Вторая", 2)
+            bad = os.path.normcase(os.path.abspath(store.db_path(first)))
+            real_connect, real_switch = db.connect, store.switch
+            calls = {"n": 0}
+
+            def flaky(path, *a, **k):
+                if os.path.normcase(os.path.abspath(path)) == bad:
+                    raise _sqlite3.DatabaseError("плохая база")
+                return real_connect(path, *a, **k)
+
+            def switch(base_id):
+                calls["n"] += 1
+                if calls["n"] == 2:  # возврат current.json не удался
+                    raise OSError("диск недоступен")
+                return real_switch(base_id)
+
+            monkeypatch.setattr(db, "connect", flaky)
+            monkeypatch.setattr(store, "switch", switch)
+            m = _ask(ws, {"type": "bases.switch", "req": 3, "id": first})
+            assert m["type"] == "error"
+            hub = c.app.state.hub
+            assert hub.db_path == second_path
+            assert _user_groups(hub.snapshot_msg()) == ["Вторая"]
+            _make_group(ws, "Ещё", 4)
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_switch_db_falls_back_and_reports_double_failure(make_bclient, store, tmp_path, monkeypatch):
+    with make_bclient() as c:
+        hub = c.app.state.hub
+        cur = hub.db_path
+        real = db.connect
+        other = str(tmp_path / "other.db")
+
+        def bad_other(path, *a, **k):
+            if path == other:
+                raise _sqlite3.DatabaseError("не база")
+            return real(path, *a, **k)
+
+        monkeypatch.setattr(db, "connect", bad_other)
+        with pytest.raises(_sqlite3.DatabaseError):
+            hub.switch_db(other)
+        assert hub.db_path == cur and hub._conn_ok()
+
+        def always_bad(path, *a, **k):
+            raise _sqlite3.DatabaseError("не база")
+
+        monkeypatch.setattr(db, "connect", always_bad)
+        with pytest.raises(RuntimeError) as ei:
+            hub.switch_db(other)
+        assert "Прежнюю базу" in str(ei.value) and "Перезапустите программу" in str(ei.value)
+        monkeypatch.setattr(db, "connect", real)
+        hub._ensure_open(cur)
+        assert hub._conn_ok()
+
+
+def _make_v2_db(path, group_name):
+    s = db.SCHEMA
+    a = s.index("    y           REAL,\n    new_name")
+    b = s.index("\n);", a)
+    c = _sqlite3.connect(path)
+    c.executescript(s[:a] + "    y           REAL" + s[b:])
+    c.execute("INSERT INTO settings(key, value) VALUES ('schema_version', '2')")
+    c.execute("INSERT INTO groups(name, kind) VALUES ('!УДАЛЕНИЕ!', 'trash')")
+    c.execute("INSERT INTO groups(name, kind) VALUES (?, 'user')", (group_name,))
+    c.commit()
+    c.close()
+
+
+def test_bases_restore_v2_backup_migrates(make_bclient, store):
+    bdir = os.path.join(store.bases_dir(), store.current_id(), "backups")
+    os.makedirs(bdir, exist_ok=True)
+    _make_v2_db(os.path.join(bdir, "state-20200101-000000.db"), "Из v2")
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            m = _ask(ws, {"type": "bases.restore", "req": 1, "file": "state-20200101-000000.db"})
+            assert m["type"] == "ack", m
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        hub = c.app.state.hub
+        assert _user_groups(hub.snapshot_msg()) == ["Из v2"]
+        ver = hub.conn.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]
+        assert _json.loads(ver) == db.SCHEMA_VERSION
+        cols = {r[1] for r in hub.conn.execute("PRAGMA table_info(files)")}
+        assert {"new_name", "converted_group_id"} <= cols
+
+
+def test_interval_restored_when_base_fields_fail_after_write(make_bclient, store, monkeypatch):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            hub = c.app.state.hub
+
+            def boom(**kw):
+                raise OSError("диск занят")
+
+            monkeypatch.setattr(hub.state, "set_settings", boom)
+            m = _ask(ws, {"type": "settings.set", "req": 1, "scan_interval_min": 6, "theme": "light"})
+            assert m["type"] == "error"
+            assert store.app_settings()["scan_interval_min"] == 10
+        finally:
+            ws.__exit__(None, None, None)

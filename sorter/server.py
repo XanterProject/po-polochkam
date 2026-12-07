@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import VERSION, applier, db, scanner
 from . import shell as shell_module
-from .bases import BaseStore, _validate_interval
+from .bases import BaseStore, validate_interval
 from .planner import build_plan, plan_token
 from .state import DEFAULT_SETTINGS, State, ValidationError, chunks
 
@@ -115,14 +115,44 @@ class Hub:
 
     def switch_db(self, path: str) -> None:
         """Закрыть соединение с текущей базой и открыть другую (с миграциями).
-        Потоки скана/применения/раскрытия открывают свои соединения по self.db_path."""
+        Потоки скана/применения/раскрытия открывают свои соединения по self.db_path.
+        Если новую открыть не удалось — один раз заново открывается прежняя
+        (self.db_path) и исключение пробрасывается; если не открылась и она —
+        RuntimeError с понятным текстом (соединение тогда закрыто)."""
+        old_path = self.db_path
         try:
             self.conn.close()
         except Exception:  # noqa: BLE001
             log.exception("Не удалось закрыть базу")
-        self.conn = db.connect(path)
-        self.state = State(self.conn)
+        try:
+            conn = db.connect(path)
+        except Exception as e:
+            log.exception("Не удалось открыть базу %s", path)
+            try:
+                back = db.connect(old_path)
+            except Exception as e2:  # noqa: BLE001
+                log.exception("Не удалось заново открыть прежнюю базу %s", old_path)
+                raise RuntimeError(
+                    f"Не удалось открыть базу {path}: {e}. Прежнюю базу {old_path} "
+                    f"открыть тоже не удалось: {e2}. Перезапустите программу."
+                ) from e2
+            self.conn, self.state = back, State(back)
+            raise
+        self.conn, self.state, self.db_path = conn, State(conn), path
+
+    def _conn_ok(self) -> bool:
+        try:
+            self.conn.execute("SELECT 1")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ensure_open(self, path: str) -> None:
+        """После сбоя: соединение должно быть открыто на path (иначе — открыть)."""
+        if self.db_path == path and self._conn_ok():
+            return
         self.db_path = path
+        self.switch_db(path)
 
     def _bases_busy(self) -> str | None:
         if self.applying:
@@ -132,13 +162,6 @@ class Hub:
         if applier.pending_run(self.conn) is not None:
             return PENDING_RUN_BASES
         return None
-
-    def _reopen_after_failure(self, path: str) -> None:
-        try:
-            self.switch_db(path)
-        except Exception:  # noqa: BLE001
-            log.exception("Не удалось вернуть базу %s", path)
-            raise
 
     def _base_change(self, t: str, m: dict) -> None:
         """bases.reset / bases.switch / bases.restore. Вызывается под db_lock, когда
@@ -150,7 +173,8 @@ class Hub:
         if t == "bases.restore":
             file = m["file"]
             store.check_backup(file)
-            pre = os.path.basename(store.backup_now(old_id))
+            # без ротации: иначе при пяти копиях удалилась бы та, на которую откатываемся
+            pre = os.path.basename(store.backup_now(old_id, prune=False))
             self.conn.close()
             try:
                 store.restore(file, old_path)
@@ -158,10 +182,13 @@ class Hub:
             except BaseException:
                 log.exception("Откат на копию %s не удался", file)
                 try:  # вернуть состояние до отката
+                    with contextlib.suppress(Exception):
+                        self.conn.close()
                     store.restore(pre, old_path)
                 finally:
-                    self._reopen_after_failure(old_path)
+                    self._ensure_open(old_path)
                 raise
+            store.prune_backups(old_id)
             return
         if t == "bases.reset":
             new_id = store.new_base()
@@ -172,10 +199,12 @@ class Hub:
             self.switch_db(store.db_path(new_id))
         except BaseException:
             log.exception("Не удалось открыть базу %s", new_id)
-            store.switch(old_id)
-            if t == "bases.reset":  # пустая база, которую не удалось открыть, не нужна
-                shutil.rmtree(os.path.dirname(store.db_path(new_id)), ignore_errors=True)
-            self._reopen_after_failure(old_path)
+            try:
+                store.switch(old_id)
+                if t == "bases.reset":  # пустая база, которую не удалось открыть, не нужна
+                    shutil.rmtree(os.path.dirname(store.db_path(new_id)), ignore_errors=True)
+            finally:
+                self._ensure_open(old_path)
             raise
 
     async def handle_bases(self, ws, t: str, m: dict, req) -> None:
@@ -544,7 +573,7 @@ class Hub:
             app_fields = {}
             if self.bases is not None and "scan_interval_min" in fields:
                 app_fields["scan_interval_min"] = fields.pop("scan_interval_min")
-                _validate_interval(app_fields["scan_interval_min"])
+                validate_interval(app_fields["scan_interval_min"])
             cur = s.get_settings()
             srcs = fields.get("sources", cur["sources"])
             dest = fields.get("destination", cur["destination"])
@@ -552,9 +581,17 @@ class Hub:
                 isinstance(x, str) and _src_in_dest(x, dest) for x in srcs
             ):
                 raise ValidationError(SRC_IN_DEST)
-            new = s.set_settings(**fields)
+            # интервал (app.json) — первым; если затем не примутся поля базы, он
+            # возвращается прежним: запрос не применяется наполовину
+            prev_app = self.bases.app_settings() if app_fields else None
             if app_fields:
                 self.bases.set_app_settings(**app_fields)
+            try:
+                new = s.set_settings(**fields)
+            except BaseException:
+                if prev_app is not None:
+                    self.bases.set_app_settings(**prev_app)
+                raise
             dropped = self._drop_removed_sources(cur["sources"], new["sources"], new["destination"])
             if {"sources", "destination", "scan_interval_min"} & (set(fields) | set(app_fields)):
                 self.request_scan()  # смена путей — скан; смена интервала — будит цикл

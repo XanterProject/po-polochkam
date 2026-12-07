@@ -86,7 +86,8 @@ def _write_json_atomic(path: str, data: dict) -> None:
         raise
 
 
-def _validate_interval(v) -> None:
+def validate_interval(v) -> None:
+    """Проверка общего интервала скана (минуты, целое >= 1); ValidationError по-русски."""
     if not isinstance(v, int) or isinstance(v, bool) or v < 1:
         raise ValidationError("Интервал сканирования должен быть целым числом минут не меньше 1")
 
@@ -329,10 +330,15 @@ class BaseStore:
         bdir = self._backups_dir(base_id)
         os.makedirs(bdir, exist_ok=True)
         stamp = datetime.now().strftime(_STAMP)
-        target, n = os.path.join(bdir, f"state-{stamp}.db"), 2
+        # номер — больше всех уже бывших в эту секунду: имя, освобождённое ротацией,
+        # не переиспользуется (иначе новая копия считалась бы самой старой)
+        used = [int(m.group(2) or 1) for m in map(_BACKUP_RE.match, os.listdir(bdir))
+                if m and m.group(1) == stamp]
+        n = max(used) + 1 if used else 1
+        target = os.path.join(bdir, f"state-{stamp}.db" if n == 1 else f"state-{stamp}-{n}.db")
         while os.path.exists(target):
-            target = os.path.join(bdir, f"state-{stamp}-{n}.db")
             n += 1
+            target = os.path.join(bdir, f"state-{stamp}-{n}.db")
         try:
             _copy_db(self.db_path(base_id), target)
         except BaseException:
@@ -368,10 +374,16 @@ class BaseStore:
         self._prune_backups(base_id)
         return target
 
-    def backup_now(self, base_id: str) -> str:
+    def backup_now(self, base_id: str, prune: bool = True) -> str:
+        """prune=False — без ротации (копия перед откатом: иначе ротация могла бы
+        удалить ту самую копию, на которую откатываемся); тогда потом prune_backups()."""
         target = self._make_backup(base_id)
-        self._prune_backups(base_id)
+        if prune:
+            self._prune_backups(base_id)
         return target
+
+    def prune_backups(self, base_id: str) -> None:
+        self._prune_backups(base_id)
 
     def _backup_path(self, file: str) -> str:
         if not isinstance(file, str) or not _BACKUP_RE.match(file):
@@ -465,7 +477,7 @@ class BaseStore:
             with open(self._app_file(), encoding="utf-8") as f:
                 data = json.load(f)
             v = data["scan_interval_min"]
-            _validate_interval(v)
+            validate_interval(v)
             return {"scan_interval_min": v}
         except (OSError, ValueError, KeyError, TypeError, ValidationError):
             pass
@@ -478,7 +490,7 @@ class BaseStore:
                 c.close()
             if row:
                 stored = json.loads(row[0])
-                _validate_interval(stored)
+                validate_interval(stored)
                 v = stored
         except (sqlite3.Error, ValueError, TypeError, RuntimeError, ValidationError):
             pass
@@ -490,7 +502,7 @@ class BaseStore:
         for k, v in kw.items():
             if k != "scan_interval_min":
                 raise ValidationError(f"Неизвестная настройка: {k}")
-            _validate_interval(v)
+            validate_interval(v)
         out = {**self.app_settings(), **kw}
         _write_json_atomic(self._app_file(), out)
         return out
