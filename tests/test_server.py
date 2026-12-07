@@ -280,12 +280,17 @@ from sorter.planner import Op, Plan
 
 
 def test_scan_failure_broadcasts_error(make_client, monkeypatch):
+    connected = threading.Event()
+
     def boom(*a, **k):
+        # сбой только после подключения клиента: иначе ошибка рассылается в пустоту
+        assert connected.wait(10)
         raise RuntimeError("шара недоступна")
 
     monkeypatch.setattr(scanner, "scan", boom)
     with make_client(start_scanner=True) as c:
         ws, _ = connect(c)
+        connected.set()
         try:
             err = recv_type(ws, "error")
             assert err["message"] == "Ошибка сканирования: шара недоступна"
