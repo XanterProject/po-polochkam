@@ -275,6 +275,7 @@ def test_new_base_rotates_three_versions(tmp_path):
     ids = [first]
     for _ in range(4):
         ids.append(s.new_base())
+        s.rotate_versions()
     assert s.current_id() == ids[-1]
     versions = [v["id"] for v in s.listing()["versions"]]
     assert versions == [ids[3], ids[2], ids[1]]  # новые сверху
@@ -428,7 +429,9 @@ def test_app_settings_interval_global(tmp_path):
     c = db.connect(s.db_path())
     State(c).set_settings(scan_interval_min=25)
     c.close()
-    assert s.app_settings() == {"scan_interval_min": 25}  # первое чтение — из текущей базы
+    assert s.app_settings() == {"scan_interval_min": 25}  # без app.json — из текущей базы, в памяти
+    assert not (tmp_path / "app.json").exists()
+    s.seed_app_settings()
     assert json.loads((tmp_path / "app.json").read_text("utf-8")) == {"scan_interval_min": 25}
     s.new_base()
     assert s.app_settings()["scan_interval_min"] == 25  # смена базы не меняет интервал
@@ -459,3 +462,175 @@ def test_backup_name_not_reused_after_prune(tmp_path):
     assert len(store.listing()["current"]["backups"]) == 6
     store.prune_backups(cur)
     assert len(store.listing()["current"]["backups"]) == 5
+
+
+def test_rotation_keeps_base_that_was_current_before_reset(tmp_path):
+    """A (самая старая, усыновлённая) -> сброс x3 -> переключились на A -> сброс: A жива."""
+    s = _store(tmp_path)
+    a = s.current_id()
+    for _ in range(3):
+        s.new_base()
+    s.rotate_versions()
+    s.switch(a)
+    e = s.new_base()
+    s.rotate_versions()
+    assert os.path.exists(s.db_path(a))
+    assert s.current_id() == e
+    assert a in [v["id"] for v in s.listing()["versions"]]
+    assert len(s.listing()["versions"]) == 3
+
+
+def test_adopted_survives_reset_switch_reset(tmp_path):
+    _legacy(tmp_path)
+    s = BaseStore(str(tmp_path))
+    s.adopt_legacy()
+    adopted = s.current_id()
+    for _ in range(3):
+        s.new_base()
+        s.rotate_versions()
+    s.switch(adopted)
+    s.new_base()
+    s.rotate_versions()
+    assert os.path.exists(s.db_path(adopted))
+
+
+def test_rotation_only_in_rotate_versions(tmp_path, monkeypatch):
+    """Сброс сам ничего не удаляет; неудавшийся сброс не теряет старейшую версию."""
+    s = _store(tmp_path)
+    first = s.current_id()
+    for _ in range(4):
+        s.new_base()
+    assert len(s._all_ids()) == 5  # 4 версии + текущая, ротации ещё не было
+    real = db.connect
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        raise sqlite3.OperationalError("boom")
+
+    monkeypatch.setattr(db, "connect", flaky)
+    with pytest.raises(sqlite3.OperationalError):
+        s.new_base()
+    monkeypatch.setattr(db, "connect", real)
+    assert os.path.exists(s.db_path(first))
+    assert len(s._all_ids()) == 5
+    s.rotate_versions()
+    assert not os.path.exists(os.path.join(s.bases_dir(), first))
+
+
+def test_backup_has_no_wal_and_prune_removes_sidecars(tmp_path):
+    s = _store(tmp_path)
+    cur = s.current_id()
+    _bump(s, "X")
+    target = s.backup_now(cur)
+    bdir = os.path.dirname(target)
+    assert c_mode(target) == "delete"
+    assert [f for f in os.listdir(bdir) if f.endswith(("-wal", "-shm"))] == []
+    # осиротевшие боковые файлы удаляются вместе с копией
+    for _ in range(6):
+        t = s.backup_now(cur, prune=False)
+        for sfx in ("-wal", "-shm"):
+            open(t + sfx, "wb").close()
+    s.prune_backups(cur)
+    left = os.listdir(bdir)
+    dbs = [f for f in left if f.endswith(".db")]
+    assert len(dbs) == 5
+    for f in left:
+        if f.endswith(("-wal", "-shm")):
+            assert f.rsplit("-", 1)[0] in dbs
+
+
+def c_mode(path):
+    c = sqlite3.connect(path)
+    try:
+        return c.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        c.close()
+
+
+def test_store_lock_blocks_second_holder(tmp_path):
+    pytest.importorskip("msvcrt")
+    with bases_mod.store_lock(str(tmp_path)):
+        with pytest.raises(RuntimeError, match="уже запускается"):
+            with bases_mod.store_lock(str(tmp_path), timeout=0.2, interval=0.05):
+                pass
+    with bases_mod.store_lock(str(tmp_path), timeout=0.2):  # после освобождения — берётся
+        pass
+
+
+def test_prepare_store_takes_lock(tmp_path):
+    from sorter import main as main_mod
+    pytest.importorskip("msvcrt")
+    with bases_mod.store_lock(str(tmp_path)):
+        orig = bases_mod.store_lock
+        main_mod.store_lock = lambda root: orig(root, timeout=0.2, interval=0.05)
+        try:
+            with pytest.raises(RuntimeError, match="уже запускается"):
+                main_mod.prepare_store(str(tmp_path))
+        finally:
+            main_mod.store_lock = orig
+
+
+def test_current_without_state_db_falls_back_to_newest(tmp_path):
+    s = _store(tmp_path)
+    older = s.current_id()
+    newer = s.new_base()
+    s.new_base()
+    cur = s.current_id()
+    os.remove(s.db_path(cur))
+    s2 = BaseStore(str(tmp_path))
+    s2.adopt_legacy()
+    assert s2.current_id() == newer
+    assert older in s2._all_ids()
+
+
+@pytest.mark.parametrize("content", [b"", b"this is not a database at all" * 10, None])
+def test_unreadable_legacy_goes_to_new_empty_base(tmp_path, content):
+    legacy = tmp_path / "state.db"
+    if content is None:  # валидная SQLite без settings
+        c = sqlite3.connect(legacy)
+        c.execute("CREATE TABLE x(a)")
+        c.commit()
+        c.close()
+        content = legacy.read_bytes()
+    else:
+        legacy.write_bytes(content)
+    s = BaseStore(str(tmp_path))
+    s.adopt_legacy()
+    c = db.connect(s.db_path())
+    try:
+        assert c.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+    finally:
+        c.close()
+    kept = [f for f in os.listdir(tmp_path) if f.startswith("state.db.unreadable-")]
+    assert len(kept) == 1 and (tmp_path / kept[0]).read_bytes() == content
+
+
+def test_unreadable_legacy_rename_failure_ok(tmp_path, monkeypatch):
+    legacy = tmp_path / "state.db"
+    legacy.write_bytes(b"garbage garbage garbage")
+    real = os.replace
+
+    def bad(a, b, *x, **k):
+        if str(a).endswith("state.db"):
+            raise PermissionError("busy")
+        return real(a, b, *x, **k)
+
+    monkeypatch.setattr(os, "replace", bad)
+    s = BaseStore(str(tmp_path))
+    s.adopt_legacy()
+    assert legacy.read_bytes() == b"garbage garbage garbage"
+    assert os.path.exists(s.db_path())
+
+
+def test_app_settings_read_does_not_write(tmp_path, monkeypatch):
+    s = _store(tmp_path)
+
+    def boom(*a, **k):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(bases_mod, "_write_json_atomic", boom)
+    assert s.app_settings() == {"scan_interval_min": DEFAULT_SETTINGS["scan_interval_min"]}
+    (tmp_path / "app.json").write_text("{broken", "utf-8")
+    assert s.app_settings()["scan_interval_min"] == DEFAULT_SETTINGS["scan_interval_min"]
+    assert (tmp_path / "app.json").read_text("utf-8") == "{broken"

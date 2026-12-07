@@ -208,6 +208,11 @@ class Hub:
             finally:
                 self._ensure_open(old_path)
             raise
+        if t == "bases.reset":  # старые версии удаляются, только когда новая база открылась
+            try:
+                store.rotate_versions()
+            except Exception:  # noqa: BLE001 — лишняя версия не повод для ошибки
+                log.exception("Ротация версий базы не удалась")
 
     async def handle_bases(self, ws, t: str, m: dict, req) -> None:
         async def err(text: str):

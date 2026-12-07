@@ -54,6 +54,7 @@ export function clampInterval(v) {
 }
 
 export const RESET_TEXT = "Сбросить разметку (базу)? Копия будет сохранена.";
+export const BUSY_SCAN = "Идёт сканирование, подождите"; // как на сервере
 export const UNAVAILABLE = "Недоступно"; // сервер без баз
 const RESET_DONE_TEXT = "Готово. " + RESET_TEXT;
 export const PLAN_CHANGED = "План изменился — проверьте ещё раз";
@@ -393,6 +394,20 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
   });
   // После успешного «Применить»: предложить начать с чистой разметки. Сервер без баз — тихо ничего.
   let resetting = false;
+  const waitScanEnd = () =>
+    new Promise((resolve) => {
+      if (!scanning()) return resolve();
+      const timer = setTimeout(done, 300000);
+      let unsub;
+      function done() {
+        clearTimeout(timer);
+        if (typeof unsub === "function") unsub();
+        resolve();
+      }
+      unsub = store.subscribe(() => {
+        if (!scanning()) done();
+      });
+    });
   async function offerReset() {
     if (resetting) return;
     resetting = true;
@@ -402,7 +417,15 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
         resetting = false;
         return;
       }
-      await conn.send("bases.reset"); // дальше придёт reload
+      try {
+        await conn.send("bases.reset"); // дальше придёт reload
+      } catch (e) {
+        // применение само запросило скан, он ещё идёт: ждём его конца и пробуем один раз
+        if (!e || e.message !== BUSY_SCAN) throw e;
+        toast("Сброс после окончания сканирования…");
+        await waitScanEnd();
+        await conn.send("bases.reset");
+      }
     } catch (e) {
       resetting = false;
       if (e && e.message !== UNAVAILABLE) toast(e.message || String(e));

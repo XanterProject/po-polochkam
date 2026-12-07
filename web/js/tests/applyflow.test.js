@@ -14,7 +14,7 @@ const $ = (sel) => document.querySelector(sel);
 let base = 0;
 const SUMMARY = (moves) => ({ moves, to_trash: 0, to_unsorted: 0, links: 0, rmdirs: 0 });
 
-function mkApp(send, files = []) {
+function mkApp(send, files = [], scanFn = () => ({ running: false, scanned: 0 }), subs = []) {
   base = opens().length;
   const mk = (id) => {
     const d = document.createElement("div");
@@ -36,7 +36,7 @@ function mkApp(send, files = []) {
     on: (t, fn) => (handlers[t] = handlers[t] || []).push(fn),
   };
   const settings = { destination: "D:/out", sources: ["D:/src"], scan_interval_min: 10 };
-  const store = { settings: () => settings, files: () => files, scan: () => ({ running: false, scanned: 0 }), subscribe() {} };
+  const store = { settings: () => settings, files: () => files, scan: scanFn, subscribe(fn) { subs.push(fn); return () => subs.splice(subs.indexOf(fn), 1); } };
   createApply({ store, conn, toolbarEl, scanEl, overlayRoot });
   return { emit, log, overlayRoot, done: () => [toolbarEl, scanEl, overlayRoot].forEach((e) => e.remove()) };
 }
@@ -250,4 +250,33 @@ test("apply: «Остаться» закрывает вопрос без сбр�
   assertEq(opens().length, base);
   assertEq(app2.log.some((l) => l[0] === "bases.list"), false);
   app2.done();
+});
+
+test("apply: сброс после «Применить» при идущем скане ждёт его конца и повторяется", async () => {
+  let running = false; // перед «Применить» скана нет; его запрашивает само применение
+  const subs = [];
+  let resets = 0;
+  const send = (type, payload, emit) => {
+    if (type === "bases.reset") {
+      resets++;
+      return running ? Promise.reject(new Error("Идёт сканирование, подождите")) : Promise.resolve({});
+    }
+    return basesSend(type, payload, emit);
+  };
+  const app = mkApp(send, [], () => ({ running, scanned: 0 }), subs);
+  await startAndConfirm();
+  running = true;
+  app.emit("apply_result", { done: 1, failed: [], removed_dirs: [], moved: 1, links: 0 });
+  await until(() => q(".report-done"), "отчёт");
+  q(".modal-ok").click();
+  await until(() => modalText() === RESET_Q, "вопрос про сброс");
+  q(".modal-ok").click();
+  await until(() => resets === 1, "первая попытка");
+  await until(() => app.overlayRoot.querySelector(".toast") && app.overlayRoot.querySelector(".toast").textContent.includes("Сброс после окончания сканирования"), "тост");
+  await tick(100);
+  assertEq(resets, 1);
+  running = false;
+  subs.slice().forEach((f) => f());
+  await until(() => resets === 2, "повтор после конца скана");
+  app.done();
 });

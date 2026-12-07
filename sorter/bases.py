@@ -14,6 +14,8 @@ import os
 import re
 import shutil
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +26,8 @@ KEEP_VERSIONS = 3
 KEEP_STARTUP_BACKUPS = 5
 DB_NAME = "state.db"
 CURRENT_FILE = "current.json"
+RETIRED_FILE = "retired.json"
+LOCK_FILE = ".lock"
 APP_FILE = "app.json"
 log = logging.getLogger(__name__)
 
@@ -84,6 +88,49 @@ def _write_json_atomic(path: str, data: dict) -> None:
         except OSError:
             pass
         raise
+
+
+_RETIRED_FMT = "%Y-%m-%dT%H:%M:%S.%f"
+
+
+class _LegacyUnreadable(Exception):
+    """Старый state.db — не БД или без schema_version: переносить нечего."""
+
+
+@contextmanager
+def store_lock(root: str, timeout: float = 5.0, interval: float = 0.1):
+    """Исключительная блокировка bases\\.lock на время подготовки хранилища
+    (два одновременных первых запуска). Не удалось за timeout — RuntimeError.
+    Без msvcrt (не Windows) блокировка не берётся."""
+    try:
+        import msvcrt
+    except ImportError:
+        yield
+        return
+    folder = os.path.join(root, "bases")
+    os.makedirs(folder, exist_ok=True)
+    f = open(os.path.join(folder, LOCK_FILE), "a+b")
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Программа уже запускается") from None
+                time.sleep(interval)
+        try:
+            yield
+        finally:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        f.close()
 
 
 def validate_interval(v) -> None:
@@ -161,10 +208,35 @@ class BaseStore:
                 out.append(((m.group(1), int(m.group(2) or 1)), name))
         return [name for _, name in sorted(out)]
 
+    def _retired_at(self, base_id: str) -> str:
+        """Когда база перестала быть текущей (для баз без метки — время создания)."""
+        try:
+            with open(os.path.join(self._base_dir(base_id), RETIRED_FILE), encoding="utf-8") as f:
+                v = json.load(f)["retired"]
+            datetime.strptime(v, _RETIRED_FMT)
+            return v
+        except (OSError, ValueError, KeyError, TypeError):
+            m = _ID_RE.match(base_id)
+            t = datetime.strptime(m.group(1), _STAMP) if m else datetime.min
+            return t.strftime(_RETIRED_FMT)
+
+    def _mark_retired(self, base_id: str) -> None:
+        """Записать, что база перестала быть текущей; метка строго позже всех прежних."""
+        now = datetime.now()
+        latest = max((self._retired_at(i) for i in self._all_ids()), default=None)
+        if latest is not None and now.strftime(_RETIRED_FMT) <= latest:
+            now = datetime.strptime(latest, _RETIRED_FMT) + timedelta(microseconds=1)
+        try:
+            _write_json_atomic(os.path.join(self._base_dir(base_id), RETIRED_FILE),
+                               {"retired": now.strftime(_RETIRED_FMT)})
+        except OSError as e:
+            log.warning("Не удалось записать время ухода базы %s: %s", base_id, e)
+
     def _version_ids(self) -> list[str]:
-        """Старые версии (без текущей), новые первыми."""
+        """Старые версии (без текущей), покинувшие текущую позже — первыми."""
         cur = self.current_id()
-        return [i for i in reversed(self._all_ids()) if i != cur]
+        ids = [i for i in self._all_ids() if i != cur]
+        return sorted(ids, key=lambda i: (self._retired_at(i), i), reverse=True)
 
     # ---------- переезд со старой раскладки ----------
 
@@ -178,17 +250,24 @@ class BaseStore:
         current.json удаляется только созданное этим запуском, оригинал не тронут.
         """
         if os.path.exists(self._current_file()):
+            self._ensure_current_exists()
             return
         os.makedirs(self.bases_dir(), exist_ok=True)
         legacy = os.path.join(self.root, DB_NAME)
         if os.path.exists(legacy):
             self._set_aside_interrupted()
-            self._adopt_from(legacy)
+            try:
+                self._adopt_from(legacy)
+            except _LegacyUnreadable:
+                self._start_empty(legacy)
             return
         existing = self._all_ids()
         if existing:  # current.json потерян (прерванное создание) — берём новейшую базу
             self._set_current(existing[-1])
             return
+        self._create_empty_current()
+
+    def _create_empty_current(self) -> str:
         base_id = self._new_id()
         target_dir = self._base_dir(base_id)
         os.makedirs(target_dir)
@@ -199,6 +278,30 @@ class BaseStore:
         except BaseException:
             self._remove_created(created, [target_dir])
             raise
+        return base_id
+
+    def _ensure_current_exists(self) -> None:
+        """current.json указывает на папку без state.db — берём новейшую целую базу."""
+        try:
+            cid = self.current_id()
+        except RuntimeError:
+            return
+        if os.path.isfile(self.db_path(cid)):
+            return
+        existing = self._all_ids()
+        if existing:
+            log.warning("База %s не найдена, берём %s", cid, existing[-1])
+            self._set_current(existing[-1])
+
+    def _start_empty(self, legacy: str) -> None:
+        """Нечитаемый старый state.db не блокирует запуск: новая пустая база,
+        файл откладывается (никогда не удаляется)."""
+        self._create_empty_current()
+        stamp = datetime.now().strftime(_STAMP)
+        try:
+            os.replace(legacy, f"{legacy}.unreadable-{stamp}")
+        except OSError as e:
+            log.warning("Не удалось переименовать нечитаемый %s: %s", legacy, e)
 
     def _set_aside_interrupted(self) -> None:
         """Папки баз без current.json — следы прерванного переезда (оригинал ещё
@@ -251,6 +354,10 @@ class BaseStore:
             shutil.copy2(legacy, staged_db)
             if os.path.exists(legacy + "-wal"):
                 shutil.copy2(legacy + "-wal", staged_db + "-wal")
+            # проверяем копию: открытие оригинала со схлопыванием WAL изменило бы его файлы
+            ver = db._stored_version(staged_db)
+            if not isinstance(ver, int) or isinstance(ver, bool):
+                raise _LegacyUnreadable()
             src = sqlite3.connect(staged_db)
             try:
                 want = self._row_counts(src)
@@ -272,7 +379,7 @@ class BaseStore:
             self._set_current(base_id)
         except BaseException as e:
             self._remove_created(created, dirs)
-            if isinstance(e, Exception):
+            if isinstance(e, Exception) and not isinstance(e, _LegacyUnreadable):
                 raise RuntimeError(
                     f"Не удалось перенести базу {legacy} в {target_dir}: {e}. "
                     "Старая база не изменена. Закройте другие копии программы и запустите снова."
@@ -341,6 +448,11 @@ class BaseStore:
             target = os.path.join(bdir, f"state-{stamp}-{n}.db")
         try:
             _copy_db(self.db_path(base_id), target)
+            c = sqlite3.connect(target)
+            try:
+                c.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                c.close()
         except BaseException:
             try:  # частичная копия бесполезна
                 os.remove(target)
@@ -351,10 +463,11 @@ class BaseStore:
 
     def _prune_backups(self, base_id: str) -> None:
         for name, _ in self._backups(base_id)[KEEP_STARTUP_BACKUPS:]:
-            try:
-                os.remove(os.path.join(self._backups_dir(base_id), name))
-            except OSError:
-                pass
+            for sfx in ("", "-wal", "-shm"):
+                try:
+                    os.remove(os.path.join(self._backups_dir(base_id), name + sfx))
+                except OSError:
+                    pass
 
     def startup_backup(self) -> str | None:
         base_id = self.current_id()
@@ -449,22 +562,30 @@ class BaseStore:
     # ---------- сброс и переключение ----------
 
     def new_base(self) -> str:
+        """Новая пустая база становится текущей. Ротацию старых версий делает
+        rotate_versions() — после того как сервер успешно открыл новую базу."""
+        old = self.current_id()
         base_id = self._new_id()
         target_dir = self._base_dir(base_id)
         os.makedirs(target_dir)
         try:
             db.connect(os.path.join(target_dir, DB_NAME)).close()
+            self._mark_retired(old)
             self._set_current(base_id)
         except BaseException:
             shutil.rmtree(target_dir, ignore_errors=True)
             raise
+        return base_id
+
+    def rotate_versions(self) -> None:
+        """Удаляет версии сверх KEEP_VERSIONS: ту, что покинула текущую раньше всех."""
         for old in self._version_ids()[KEEP_VERSIONS:]:
             shutil.rmtree(self._base_dir(old), ignore_errors=True)
-        return base_id
 
     def switch(self, base_id: str) -> None:
         if base_id not in self._version_ids():
             raise ValidationError("Версия базы не найдена")
+        self._mark_retired(self.current_id())
         self._set_current(base_id)
 
     # ---------- общие настройки программы ----------
@@ -472,17 +593,19 @@ class BaseStore:
     def _app_file(self) -> str:
         return os.path.join(self.root, APP_FILE)
 
-    def app_settings(self) -> dict:
+    def _read_app_file(self) -> int | None:
         try:
             with open(self._app_file(), encoding="utf-8") as f:
-                data = json.load(f)
-            v = data["scan_interval_min"]
+                v = json.load(f)["scan_interval_min"]
             validate_interval(v)
-            return {"scan_interval_min": v}
+            return v
         except (OSError, ValueError, KeyError, TypeError, ValidationError):
-            pass
+            return None
+
+    def _seed_interval(self) -> int:
+        """Значение по умолчанию; при наличии — из текущей базы (первый запуск)."""
         v = DEFAULT_SETTINGS["scan_interval_min"]
-        try:  # первое чтение — значение из текущей базы
+        try:
             c = _connect_ro(self.db_path())
             try:
                 row = c.execute("SELECT value FROM settings WHERE key='scan_interval_min'").fetchone()
@@ -494,9 +617,17 @@ class BaseStore:
                 v = stored
         except (sqlite3.Error, ValueError, TypeError, RuntimeError, ValidationError):
             pass
-        out = {"scan_interval_min": v}
-        _write_json_atomic(self._app_file(), out)
-        return out
+        return v
+
+    def app_settings(self) -> dict:
+        """Только чтение: нет файла или он испорчен — значение по умолчанию/из базы в памяти."""
+        v = self._read_app_file()
+        return {"scan_interval_min": self._seed_interval() if v is None else v}
+
+    def seed_app_settings(self) -> None:
+        """Первый запуск: записать app.json, если его нет или он неверен."""
+        if self._read_app_file() is None:
+            _write_json_atomic(self._app_file(), {"scan_interval_min": self._seed_interval()})
 
     def set_app_settings(self, **kw) -> dict:
         for k, v in kw.items():

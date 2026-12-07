@@ -11,7 +11,7 @@ import webbrowser
 import uvicorn
 
 from . import db
-from .bases import BaseStore
+from .bases import BaseStore, store_lock
 from .server import create_app
 
 HOST = "127.0.0.1"
@@ -30,10 +30,11 @@ def prepare_store(root: str) -> BaseStore:
     """Хранилище баз перед стартом сервера: переезд со старой раскладки, открытие
     текущей базы (миграции схемы), общие настройки программы, бэкап при запуске."""
     store = BaseStore(root)
-    store.adopt_legacy()
-    db.connect(store.db_path()).close()
-    store.app_settings()  # первый запуск: интервал берётся из текущей базы
-    store.startup_backup()
+    with store_lock(root):  # два одновременных первых запуска
+        store.adopt_legacy()
+        db.connect(store.db_path()).close()
+        store.seed_app_settings()  # первый запуск: интервал берётся из текущей базы
+        store.startup_backup()
     return store
 
 
