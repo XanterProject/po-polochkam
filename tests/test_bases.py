@@ -61,6 +61,7 @@ def test_adopt_legacy_moves_db_with_wal(tmp_path):
     assert os.path.getsize(root / "state.db-wal") > 0
     (root / "state.db.bak-v2-20261201-101010").write_bytes(b"bak")
     (root / "state.db.old-20261101-101010").write_bytes(b"old")
+    orig = {sfx: (root / ("state.db" + sfx)).read_bytes() for sfx in ("", "-wal")}
 
     s = BaseStore(str(root))
     s.adopt_legacy()
@@ -72,7 +73,13 @@ def test_adopt_legacy_moves_db_with_wal(tmp_path):
     assert not (root / "state.db").exists()
     assert not (root / "state.db-wal").exists()
     assert not (root / "state.db-shm").exists()
-    assert not (root / "state.db.bak-v2-20261201-101010").exists()
+    assert (root / "state.db.bak-v2-20261201-101010").exists()  # копии-оригиналы могут остаться
+    adopted = sorted(f for f in os.listdir(root) if ".adopted-" in f)
+    assert len(adopted) == 3
+    (stamp,) = {f.split(".adopted-")[1].replace("-wal", "").replace("-shm", "") for f in adopted}
+    for sfx in ("", "-wal"):  # оригиналы не открывались и не менялись
+        assert (root / f"state.db.adopted-{stamp}{sfx}").read_bytes() == orig[sfx]
+    assert not os.path.exists(os.path.join(s.bases_dir(), cid, ".adopt"))
     assert (base_dir / "state.db.bak-v2-20261201-101010").read_bytes() == b"bak"
     assert (root / "state.db.old-20261101-101010").exists()  # не трогаем
     assert json.loads((root / "bases" / "current.json").read_text("utf-8")) == {"current": cid}
@@ -88,28 +95,118 @@ def test_adopt_legacy_moves_db_with_wal(tmp_path):
     assert s2.current_id() == cid
 
 
-def test_adopt_legacy_rolls_back_on_failure(tmp_path, monkeypatch):
-    root = tmp_path
-    c = db.connect(str(root / "state.db"))
-    _fill(c, groups=1)
-    c.close()
+def _legacy(root, wal=False):
+    """root/state.db с данными; wal=True — часть данных только в -wal."""
+    src_dir = root / "_live"
+    src_dir.mkdir()
+    live = str(src_dir / "state.db")
+    c = db.connect(live)
+    c.execute("PRAGMA wal_autocheckpoint = 0")
+    _fill(c, groups=2, files=3, placed=1)
+    if wal:
+        for sfx in ("", "-wal", "-shm"):
+            shutil.copyfile(live + sfx, str(root / ("state.db" + sfx)))
+        c.close()
+    else:
+        c.close()
+        shutil.copyfile(live, str(root / "state.db"))
+    shutil.rmtree(src_dir)
     (root / "state.db.bak-v2-20261201-101010").write_bytes(b"bak")
-    real = os.replace
+    return {f: (root / f).read_bytes() for f in os.listdir(root)}
+
+
+def _ids(root):
+    d = root / "bases"
+    return sorted(n for n in os.listdir(d) if n != "current.json") if d.exists() else []
+
+
+def test_adopt_copy_failure_leaves_original(tmp_path, monkeypatch):
+    before = _legacy(tmp_path, wal=True)
+    real = shutil.copy2
     calls = {"n": 0}
 
-    def flaky(src, dst):
+    def flaky(src, dst, *a, **kw):
         calls["n"] += 1
-        if calls["n"] == 2:
+        if calls["n"] == 2:  # основной файл скопирован, -wal — сбой
             raise OSError("busy")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(bases_mod.shutil, "copy2", flaky)
+    with pytest.raises(RuntimeError) as e:
+        BaseStore(str(tmp_path)).adopt_legacy()
+    assert "не изменена" in str(e.value)
+    assert {f: (tmp_path / f).read_bytes() for f in os.listdir(tmp_path) if f != "bases"} == before
+    assert not (tmp_path / "bases" / "current.json").exists()
+    assert _ids(tmp_path) == []
+
+
+def test_adopt_verify_failure_leaves_original(tmp_path, monkeypatch):
+    before = _legacy(tmp_path, wal=True)
+
+    def bad(path, want):
+        raise RuntimeError("mismatch")
+
+    monkeypatch.setattr(BaseStore, "_verify_copy", staticmethod(bad))
+    with pytest.raises(RuntimeError):
+        BaseStore(str(tmp_path)).adopt_legacy()
+    assert {f: (tmp_path / f).read_bytes() for f in os.listdir(tmp_path) if f != "bases"} == before
+    assert not (tmp_path / "bases" / "current.json").exists()
+    assert _ids(tmp_path) == []
+
+
+def test_adopt_redone_after_interrupt(tmp_path):
+    _legacy(tmp_path)
+    stale = tmp_path / "bases" / "20200101-000000"
+    stale.mkdir(parents=True)
+    (stale / "state.db").write_bytes(b"partial")
+    s = BaseStore(str(tmp_path))
+    s.adopt_legacy()
+    assert s.current_id() != "20200101-000000"
+    assert s.listing()["versions"] == []
+    assert (s.listing()["current"]["groups"], s.listing()["current"]["items"]) == (2, 3)
+    # след прерванного переноса не удалён, а отложен
+    (aside,) = [n for n in _ids(tmp_path) if ".interrupted-" in n]
+    assert (tmp_path / "bases" / aside / "state.db").read_bytes() == b"partial"
+
+
+def test_adopt_lost_current_json_picks_newest_base(tmp_path):
+    s = _store(tmp_path)
+    cid = s.current_id()
+    os.remove(os.path.join(s.bases_dir(), "current.json"))
+    s2 = BaseStore(str(tmp_path))
+    s2.adopt_legacy()
+    assert s2.current_id() == cid
+    assert _ids(tmp_path) == [cid]
+
+
+def test_adopt_rename_failure_still_works(tmp_path, monkeypatch):
+    _legacy(tmp_path)
+    real = os.replace
+
+    def no_rename(src, dst):
+        if ".adopted-" in str(dst):
+            raise OSError("locked")
         return real(src, dst)
 
-    monkeypatch.setattr(bases_mod.os, "replace", flaky)
-    with pytest.raises(RuntimeError):
-        BaseStore(str(root)).adopt_legacy()
-    monkeypatch.setattr(bases_mod.os, "replace", real)
-    assert (root / "state.db").exists()
-    assert (root / "state.db.bak-v2-20261201-101010").exists()
-    assert not (root / "bases" / "current.json").exists()
+    monkeypatch.setattr(bases_mod.os, "replace", no_rename)
+    s = BaseStore(str(tmp_path))
+    s.adopt_legacy()
+    monkeypatch.undo()
+    cid = s.current_id()
+    assert (tmp_path / "state.db").exists()  # оригинал остался на месте
+    assert (s.listing()["current"]["groups"], s.listing()["current"]["items"]) == (2, 3)
+    s2 = BaseStore(str(tmp_path))
+    s2.adopt_legacy()  # current.json есть — повторного переезда нет
+    assert s2.current_id() == cid
+    assert _ids(tmp_path) == [cid]
+
+
+def test_ids_monotonic_after_clock_change(tmp_path):
+    s = _store(tmp_path)
+    future = os.path.join(s.bases_dir(), "29991231-235958")
+    os.mkdir(future)
+    assert s.new_base() == "29991231-235959"
+    assert s.new_base() == "30000101-000000"
 
 
 def test_adopt_creates_empty_when_nothing(tmp_path):

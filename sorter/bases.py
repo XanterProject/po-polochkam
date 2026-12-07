@@ -9,11 +9,12 @@
 import glob
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import db
@@ -24,6 +25,8 @@ KEEP_STARTUP_BACKUPS = 5
 DB_NAME = "state.db"
 CURRENT_FILE = "current.json"
 APP_FILE = "app.json"
+log = logging.getLogger(__name__)
+
 BAD_BACKUP = "Копия повреждена или создана более новой версией программы"
 
 _ID_RE = re.compile(r"^(\d{8}-\d{6})(?:-(\d+))?$")
@@ -123,7 +126,21 @@ class BaseStore:
         _write_json_atomic(self._current_file(), {"current": base_id})
 
     def _new_id(self) -> str:
-        stamp = datetime.now().strftime(_STAMP)
+        """Метка текущего времени; не раньше уже существующих id (монотонно —
+        порядок версий не переворачивается при переводе часов)."""
+        now = datetime.now().replace(microsecond=0)
+        latest = None
+        try:
+            for name in os.listdir(self.bases_dir()):
+                m = _ID_RE.match(name)
+                if m:
+                    t = datetime.strptime(m.group(1), _STAMP)
+                    latest = t if latest is None or t > latest else latest
+        except OSError:
+            pass
+        if latest is not None and now <= latest:
+            now = latest + timedelta(seconds=1)
+        stamp = now.strftime(_STAMP)
         cand, n = stamp, 2
         while os.path.exists(self._base_dir(cand)):
             cand = f"{stamp}-{n}"
@@ -151,50 +168,146 @@ class BaseStore:
     # ---------- переезд со старой раскладки ----------
 
     def adopt_legacy(self) -> None:
+        """Переход на раскладку bases\\. Выполняется, только пока нет current.json.
+
+        Старый root\\state.db не перемещается и не открывается: его файлы (с -wal)
+        копируются во временную папку, оттуда — backup API в новую базу, копия
+        проверяется, пишется current.json, и только потом оригиналы
+        переименовываются в state.db.adopted-<метка>. При сбое до записи
+        current.json удаляется только созданное этим запуском, оригинал не тронут.
+        """
         if os.path.exists(self._current_file()):
             return
         os.makedirs(self.bases_dir(), exist_ok=True)
         legacy = os.path.join(self.root, DB_NAME)
+        if os.path.exists(legacy):
+            self._set_aside_interrupted()
+            self._adopt_from(legacy)
+            return
+        existing = self._all_ids()
+        if existing:  # current.json потерян (прерванное создание) — берём новейшую базу
+            self._set_current(existing[-1])
+            return
         base_id = self._new_id()
         target_dir = self._base_dir(base_id)
-        if not os.path.exists(legacy):
-            os.makedirs(target_dir)
-            try:
-                db.connect(os.path.join(target_dir, DB_NAME)).close()
-                self._set_current(base_id)
-            except BaseException:
-                shutil.rmtree(target_dir, ignore_errors=True)
-                raise
-            return
-
-        # копии .bak-v*, затем -wal/-shm, основной файл последним; при сбое — откат
-        pairs = [
-            (f, os.path.join(target_dir, os.path.basename(f)))
-            for f in sorted(glob.glob(glob.escape(legacy) + ".bak-v*"))
-        ]
-        pairs += [
-            (legacy + sfx, os.path.join(target_dir, DB_NAME + sfx))
-            for sfx in ("-wal", "-shm")
-            if os.path.exists(legacy + sfx)
-        ]
-        pairs.append((legacy, os.path.join(target_dir, DB_NAME)))
         os.makedirs(target_dir)
-        done = []
+        created = [os.path.join(target_dir, DB_NAME + sfx) for sfx in ("", "-wal", "-shm", "-journal")]
         try:
-            for src, dst in pairs:
-                os.replace(src, dst)
-                done.append((src, dst))
+            db.connect(created[0]).close()
             self._set_current(base_id)
-        except (OSError, RuntimeError) as e:
-            for src, dst in reversed(done):
+        except BaseException:
+            self._remove_created(created, [target_dir])
+            raise
+
+    def _set_aside_interrupted(self) -> None:
+        """Папки баз без current.json — следы прерванного переезда (оригинал ещё
+        на месте). Не удаляются, а откладываются под именем, которое не
+        считается базой."""
+        stamp = datetime.now().strftime(_STAMP)
+        for name in os.listdir(self.bases_dir()):
+            if not _ID_RE.match(name) or not os.path.isdir(self._base_dir(name)):
+                continue
+            target, n = self._base_dir(f"{name}.interrupted-{stamp}"), 2
+            while os.path.exists(target):
+                target = self._base_dir(f"{name}.interrupted-{stamp}-{n}")
+                n += 1
+            try:
+                os.replace(self._base_dir(name), target)
+            except OSError as e:
+                raise RuntimeError(
+                    f"Не удалось отложить папку прерванного переноса {self._base_dir(name)}: {e}. "
+                    "Закройте другие копии программы."
+                ) from e
+
+    @staticmethod
+    def _remove_created(files: list[str], dirs: list[str]) -> None:
+        """Удаляет только перечисленные файлы и пустые папки (созданные этим запуском)."""
+        for f in files:
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log.warning("Не удалось удалить %s: %s", f, e)
+        for d in dirs:
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+
+    def _adopt_from(self, legacy: str) -> None:
+        base_id = self._new_id()
+        target_dir = self._base_dir(base_id)
+        staging = os.path.join(target_dir, ".adopt")
+        new_db = os.path.join(target_dir, DB_NAME)
+        staged_db = os.path.join(staging, DB_NAME)
+        created = [new_db + sfx for sfx in ("", "-wal", "-shm", "-journal")]
+        created += [staged_db + sfx for sfx in ("", "-wal", "-shm", "-journal")]
+        dirs = [staging, target_dir]
+        try:
+            os.makedirs(staging)
+            # 1. копия: сырые файлы во временную папку (оригинал не открываем), затем backup API
+            shutil.copy2(legacy, staged_db)
+            if os.path.exists(legacy + "-wal"):
+                shutil.copy2(legacy + "-wal", staged_db + "-wal")
+            src = sqlite3.connect(staged_db)
+            try:
+                want = self._row_counts(src)
+                dst = sqlite3.connect(new_db)
                 try:
-                    os.replace(dst, src)
-                except OSError:
-                    pass
-            shutil.rmtree(target_dir, ignore_errors=True)
-            raise RuntimeError(
-                f"Не удалось перенести базу {legacy} в {target_dir}: {e}. Закройте другие копии программы."
-            ) from e
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            for f in sorted(glob.glob(glob.escape(legacy) + ".bak-v*")):
+                dst_bak = os.path.join(target_dir, os.path.basename(f))
+                created.append(dst_bak)
+                shutil.copy2(f, dst_bak)
+            self._remove_created([staged_db + sfx for sfx in ("", "-wal", "-shm", "-journal")], [staging])
+            # 2. проверка копии
+            self._verify_copy(new_db, want)
+            # 3. копия становится текущей базой
+            self._set_current(base_id)
+        except BaseException as e:
+            self._remove_created(created, dirs)
+            if isinstance(e, Exception):
+                raise RuntimeError(
+                    f"Не удалось перенести базу {legacy} в {target_dir}: {e}. "
+                    "Старая база не изменена. Закройте другие копии программы и запустите снова."
+                ) from e
+            raise
+        # 4. оригиналы — в сторону; сбой не страшен: current.json уже указывает на копию
+        stamp = datetime.now().strftime(_STAMP)
+        for sfx in ("", "-wal", "-shm"):
+            f = legacy + sfx
+            if not os.path.exists(f):
+                continue
+            try:
+                os.replace(f, f"{legacy}.adopted-{stamp}{sfx}")
+            except OSError as e:
+                log.warning("Не удалось переименовать %s после переноса: %s", f, e)
+
+    @staticmethod
+    def _row_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+        return (
+            conn.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM groups").fetchone()[0],
+        )
+
+    @staticmethod
+    def _verify_copy(path: str, want: tuple[int, int]) -> None:
+        c = _connect_ro(path)
+        try:
+            row = c.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
+            if row is None:
+                raise RuntimeError("в копии нет версии схемы")
+            json.loads(row[0])
+            got = BaseStore._row_counts(c)
+        finally:
+            c.close()
+        if got != want:
+            raise RuntimeError(f"копия не совпадает с оригиналом (файлов/групп {got} вместо {want})")
 
     # ---------- бэкапы ----------
 
