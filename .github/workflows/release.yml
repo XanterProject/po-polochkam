@@ -34,7 +34,7 @@ jobs:
           # __COMPAT_LAYER перезапускает Edge сам себя и ломает браузерные тесты
           # (на этом раннере её не должно быть, но на всякий случай снимаем).
           Remove-Item Env:__COMPAT_LAYER -ErrorAction SilentlyContinue
-          pytest | Tee-Object -FilePath pytest.log
+          python -m pytest | Tee-Object -FilePath pytest.log
           exit $LASTEXITCODE
 
       - name: Проверить версию и собрать архив
