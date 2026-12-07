@@ -131,11 +131,17 @@ export const SHUTDOWN_CONFIRM =
 const pageErrors = [];
 const PAGE_ERRORS_MAX = 200;
 
-export function addPageError(message, path = null) {
+// Как на сервере: местное время, ISO без пояса, до секунд («2026-12-07T09:14:05»).
+export function localIso(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function addPageError(message, path = null, now = new Date()) {
   const text = String(message || "");
   const last = pageErrors[0];
   if (last && last.message === text && last.path === path) return;
-  pageErrors.unshift({ at: new Date().toISOString(), source: "страница", message: text, path });
+  pageErrors.unshift({ at: localIso(now), source: "страница", message: text, path });
   if (pageErrors.length > PAGE_ERRORS_MAX) pageErrors.length = PAGE_ERRORS_MAX;
 }
 
@@ -145,7 +151,7 @@ export function pageErrorItems() {
 
 // Серверные ошибки и ошибки страницы одним списком, новые сверху (время — ISO, сравнение строк).
 export function mergeErrors(server, page) {
-  return [...(server || []), ...(page || [])].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  return [...(server || []), ...(page || [])].sort((a, b) => (String(a.at).slice(0, 19) < String(b.at).slice(0, 19) ? 1 : String(a.at).slice(0, 19) > String(b.at).slice(0, 19) ? -1 : 0));
 }
 
 function errorStamp(iso) {
@@ -189,7 +195,8 @@ export function buildDebugPanel({ store, conn, onShutdown }) {
   let logDir = null;
   logBtn.addEventListener("click", () => {
     if (!logDir) return;
-    conn.send("debug.reveal_log").catch(() => {});
+    conn.send("debug.reveal_log").catch((e) =>
+      showToast(e && e.message ? e.message : String(e), document.getElementById("overlay-root") || document.body, 5000, "error"));
   });
   function paintErrors(items) {
     errList.textContent = "";

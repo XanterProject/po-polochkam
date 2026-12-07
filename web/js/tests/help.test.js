@@ -1,5 +1,5 @@
 import { test, assertEq } from "./harness.js";
-import { HELP_SECTIONS, debugRows, createHelp } from "../help.js";
+import { HELP_SECTIONS, debugRows, createHelp, addPageError, pageErrorItems, mergeErrors, localIso } from "../help.js";
 
 const nb = (s) => s.replace(/\s/g, " ");
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
@@ -60,4 +60,16 @@ test("help: без панели «Отладка» и «Выключить», б
   top().querySelector(".help-close").click();
   await p;
   root.remove();
+});
+
+test("errors: ошибка страницы и серверная в одном формате и порядке через границу минуты", () => {
+  assertEq(localIso(new Date(2026, 11, 7, 9, 5, 3)), "2026-12-07T09:05:03");
+  addPageError("страница", null, new Date(2026, 11, 7, 10, 0, 1));
+  const page = pageErrorItems();
+  assertEq(page[0].at, "2026-12-07T10:00:01");
+  const server = [
+    { at: "2026-12-07T10:00:02", source: "скан", message: "позже", path: null },
+    { at: "2026-12-07T09:59:59", source: "скан", message: "раньше", path: null },
+  ];
+  assertEq(mergeErrors(server, page).map((x) => x.message), ["позже", "страница", "раньше"]);
 });
