@@ -27,7 +27,8 @@ UNSORTED = "Не распределённое"
 def _serve(db_path, start_scanner):
     port = _free_port()
     app = create_app(db_path, WEB_DIR, start_scanner=start_scanner, port=port)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                                timeout_graceful_shutdown=2))
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
     for _ in range(100):
