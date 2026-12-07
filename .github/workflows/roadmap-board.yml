@@ -15,13 +15,14 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
-      PROJECT_OWNER: XanterProject
-      PROJECT_NUMBER: "1"
       PROJECT_ID: PVT_kwHODTHWus4Bu52c
       STATUS_FIELD_ID: PVTSSF_lAHODTHWus4Bu52czhs8JMw
       BUG_OPTION_ID: 33c9f3be
       ENHANCEMENT_OPTION_ID: ad1a7dce
     steps:
+      # gh project item-add/list падают с «unknown owner type» для проекта
+      # пользователя (не организации) — известный баг gh CLI. Делаем теми же
+      # запросами, что внутри него, напрямую через GraphQL.
       - name: Положить карточку в нужную колонку
         run: |
           set -e
@@ -34,7 +35,10 @@ jobs:
             echo "Нет метки bug или enhancement — пропускаю."
             exit 0
           fi
-          ITEM_ID=$(gh project item-add "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" \
-            --url "${{ github.event.issue.html_url }}" --format json --jq .id)
-          gh project item-edit --project-id "$PROJECT_ID" --id "$ITEM_ID" \
-            --field-id "$STATUS_FIELD_ID" --single-select-option-id "$OPTION_ID"
+          ITEM_ID=$(gh api graphql \
+            -f query='mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p, contentId:$c}){ item { id } } }' \
+            -f p="$PROJECT_ID" -f c="${{ github.event.issue.node_id }}" \
+            --jq .data.addProjectV2ItemById.item.id)
+          gh api graphql \
+            -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item { id } } }' \
+            -f p="$PROJECT_ID" -f i="$ITEM_ID" -f f="$STATUS_FIELD_ID" -f o="$OPTION_ID"
