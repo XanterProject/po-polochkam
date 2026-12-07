@@ -2139,3 +2139,14 @@ def test_debug_reveal_log_opens_log_dir(make_client, shell):
             assert shell.calls[-1] == ("reveal", c.app.state.hub.log_dir)
         finally:
             ws.__exit__(None, None, None)
+
+
+def test_real_favicon_served_as_svg(tmp_path, shell):
+    """Значок из web/ отдаётся с типом image/svg+xml, и страница на него ссылается."""
+    from sorter.main import web_dir as real_web_dir
+    app = create_app(str(tmp_path / "state.db"), real_web_dir(), shell=shell, start_scanner=False)
+    with TestClient(app, headers={"origin": ORIGIN}) as c:
+        r = c.get("/favicon.svg")
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("image/svg+xml")
+        assert 'href="favicon.svg"' in c.get("/").text
