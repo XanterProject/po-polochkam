@@ -6,4 +6,3 @@ logs/
 .pytest_cache/
 dist/
 docs/
-tools/
