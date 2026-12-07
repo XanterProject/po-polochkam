@@ -58,14 +58,25 @@ function btn(cls, text, onClick) {
 export function buildBasesSection({ conn, confirm, toast }) {
   const root = el("div", "bases");
   const list = el("div", "bases-list");
+  // Пока идёт запрос (или вопрос о нём), все кнопки раздела заблокированы: двойной щелчок не пошлёт его дважды.
+  // fn возвращает true, если смена базы отправлена: дальше придёт reload, кнопки остаются заблокированными.
+  let locked = false;
+  const setLocked = (v) => {
+    locked = v;
+    for (const b of root.querySelectorAll("button")) b.disabled = v;
+  };
   const run = async (fn) => {
+    if (locked) return;
+    setLocked(true);
+    let sent = false;
     try {
-      await fn();
+      sent = await fn();
     } catch (e) {
       toast(e && e.message ? e.message : String(e));
     }
+    if (!sent) setLocked(false);
   };
-  const reveal = btn("bases-reveal", "Показать папку", () => run(() => conn.send("bases.reveal")));
+  const reveal = btn("bases-reveal", "Показать папку", () => run(async () => { await conn.send("bases.reveal"); return false; }));
   root.append(reveal, list);
 
   function render(info) {
@@ -82,8 +93,9 @@ export function buildBasesSection({ conn, confirm, toast }) {
         const row = el("div", "bases-row bases-backup");
         row.append(el("span", "bases-line", formatStamp(b.at)));
         row.append(btn("bases-restore", "Откатить", () => run(async () => {
-          if (!(await confirm(restoreText(b.at), { okLabel: "Откатить" }))) return;
+          if (!(await confirm(restoreText(b.at), { okLabel: "Откатить" }))) return false;
           await conn.send("bases.restore", { file: b.file });
+          return true;
         })));
         list.appendChild(row);
       }
@@ -91,7 +103,7 @@ export function buildBasesSection({ conn, confirm, toast }) {
     for (const v of info.versions || []) {
       const row = el("div", "bases-row bases-version");
       row.append(el("span", "bases-line", `○ Версия — ${formatBaseLine(v)}`));
-      row.append(btn("bases-switch", "Переключиться", () => run(() => conn.send("bases.switch", { id: v.id }))));
+      row.append(btn("bases-switch", "Переключиться", () => run(async () => { await conn.send("bases.switch", { id: v.id }); return true; })));
       list.appendChild(row);
     }
   }
@@ -100,6 +112,7 @@ export function buildBasesSection({ conn, confirm, toast }) {
     try {
       const info = await conn.send("bases.list");
       render(info);
+      if (locked) setLocked(true);
     } catch (e) {
       list.textContent = "";
       list.appendChild(el("div", "bases-sub", e && e.message ? e.message : UNAVAILABLE));

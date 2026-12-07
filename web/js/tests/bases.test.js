@@ -43,12 +43,37 @@ test("section lists current, backups and versions; actions send requests", async
   await tick();
   assertEq(nb(asked[0]), "Откатить текущую базу на копию от 07.12 09:14? Текущее состояние сохранится копией.");
   assertEq(log[log.length - 1], ["bases.restore", { file: "f1.db" }]);
-  sec.el.querySelector(".bases-switch").click();
+  sec.el.remove();
+  // после отправленной смены раздел заблокирован (дальше reload); новый раздел — отдельная проверка
+  const sec2 = buildBasesSection({ conn, confirm: () => Promise.resolve(true), toast: (m) => toasts.push(m) });
+  document.body.appendChild(sec2.el);
+  await sec2.refresh();
+  sec2.el.querySelector(".bases-switch").click();
   await tick();
   assertEq(log[log.length - 1], ["bases.switch", { id: "b" }]);
-  conn.send = () => Promise.reject(new Error("Занято"));
-  sec.el.querySelector(".bases-switch").click();
+  sec2.el.remove();
+  const sec3 = buildBasesSection({ conn: { send: (t) => (t === "bases.list" ? Promise.resolve({ type: "bases", ...info }) : Promise.reject(new Error("Занято"))) }, confirm: () => Promise.resolve(true), toast: (m) => toasts.push(m) });
+  document.body.appendChild(sec3.el);
+  await sec3.refresh();
+  sec3.el.querySelector(".bases-switch").click();
   await tick();
   assertEq(toasts, ["Занято"]);
+  assertEq(sec3.el.querySelector(".bases-switch").disabled, false); // отказ сервера — кнопки снова доступны
+  sec3.el.remove();
+});
+
+test("section: двойной щелчок «Переключиться» шлёт один запрос, кнопки заблокированы", async () => {
+  const log = [];
+  const info = { current: { id: "a", created: null, groups: 0, placed: 0, backups: [] }, versions: [{ id: "b", created: null, groups: 1, placed: 1 }] };
+  const conn = { send: (t, p) => { log.push(t); return t === "bases.list" ? Promise.resolve({ type: "bases", ...info }) : new Promise(() => {}); } };
+  const sec = buildBasesSection({ conn, confirm: () => Promise.resolve(true), toast: () => {} });
+  document.body.appendChild(sec.el);
+  await sec.refresh();
+  const b = sec.el.querySelector(".bases-switch");
+  b.click();
+  b.click();
+  await tick();
+  assertEq(log.filter((t) => t === "bases.switch").length, 1);
+  assertEq([...sec.el.querySelectorAll("button")].every((x) => x.disabled), true);
   sec.el.remove();
 });

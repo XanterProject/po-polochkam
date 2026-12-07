@@ -403,14 +403,23 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
     }
   });
   // После успешного «Применить»: предложить начать с чистой разметки. Сервер без баз — тихо ничего.
+  let resetting = false;
   async function offerReset() {
+    if (resetting) return;
+    resetting = true;
     try {
       await conn.send("bases.list"); // сервер без баз («Недоступно») — вопроса нет
-      if (!(await confirm(RESET_DONE_TEXT, { okLabel: "Сбросить", cancelLabel: "Остаться" }))) return;
-      await conn.send("bases.reset");
+      if (!(await confirm(RESET_DONE_TEXT, { okLabel: "Сбросить", cancelLabel: "Остаться" }))) {
+        resetting = false;
+        return;
+      }
+      await conn.send("bases.reset"); // дальше придёт reload
     } catch (e) {
+      resetting = false;
       if (e && e.message !== UNAVAILABLE) toast(e.message || String(e));
+      return;
     }
+    resetting = false;
   }
   conn.on("apply_result", (m) => {
     const wasMine = mine;

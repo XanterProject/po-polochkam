@@ -134,7 +134,7 @@ def test_section_reset_switch_restore(page, env):
     assert not cdp.errors, cdp.errors
 
 
-def test_reveal_and_busy_error_toast(page):
+def test_reveal_button_no_errors(page):
     cdp = page
     _settings(cdp)
     _press(cdp, ".bases-reveal")
