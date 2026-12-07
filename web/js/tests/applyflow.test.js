@@ -46,6 +46,7 @@ const q = (sel) => (top() ? top().querySelector(sel) : null);
 const modalText = () => (q(".modal-text") || {}).textContent;
 const okSend = (type, payload, emit) => {
   if (type === "apply.preview") setTimeout(() => emit("apply_preview", { summary: SUMMARY(1), token: "t1" }), 0);
+  if (type.startsWith("bases.")) return Promise.reject(new Error("Недоступно")); // сервер без баз: вопроса о сбросе нет
   return Promise.resolve({});
 };
 
@@ -206,4 +207,47 @@ test("apply_result не из этой вкладки: отчёт не откры
   assertEq(opens().length, base);
   assertEq(app.overlayRoot.querySelector(".toast.info").textContent, "Применение выполнено в другой вкладке");
   app.done();
+});
+
+const RESET_Q = "Готово. Сбросить разметку (базу)? Копия будет сохранена.";
+const basesSend = (type, payload, emit) => {
+  if (type === "apply.preview") setTimeout(() => emit("apply_preview", { summary: SUMMARY(1), token: "t1" }), 0);
+  return Promise.resolve({});
+};
+
+test("apply: после чистого отчёта — вопрос про сброс; «Сбросить» шлёт bases.reset", async () => {
+  const app = mkApp(basesSend);
+  await startAndConfirm();
+  app.emit("apply_result", { done: 1, failed: [], removed_dirs: [], moved: 1, links: 0 });
+  await until(() => q(".report-done"), "отчёт");
+  q(".modal-ok").click();
+  await until(() => modalText() === RESET_Q, "вопрос про сброс");
+  assertEq([...top().querySelectorAll("button")].map((b) => b.textContent), ["Остаться", "Сбросить"]);
+  q(".modal-ok").click();
+  await until(() => app.log.some((l) => l[0] === "bases.reset"), "bases.reset");
+  app.done();
+});
+
+test("apply: «Остаться» закрывает вопрос без сброса; с ошибками вопроса нет", async () => {
+  const app = mkApp(basesSend);
+  await startAndConfirm();
+  app.emit("apply_result", { done: 1, failed: [], removed_dirs: [], moved: 1, links: 0 });
+  await until(() => q(".report-done"), "отчёт");
+  q(".modal-ok").click();
+  await until(() => modalText() === RESET_Q, "вопрос про сброс");
+  q(".modal-cancel").click();
+  await tick(400);
+  assertEq(opens().length, base);
+  assertEq(app.log.some((l) => l[0] === "bases.reset"), false);
+  app.done();
+
+  const app2 = mkApp(basesSend);
+  await startAndConfirm();
+  app2.emit("apply_result", { done: 1, failed: [{ src: "a", dst: "b", error: "x" }], removed_dirs: [], moved: 1, links: 0 });
+  await until(() => q(".report-failed"), "отчёт с ошибкой");
+  q(".modal-ok").click();
+  await tick(400);
+  assertEq(opens().length, base);
+  assertEq(app2.log.some((l) => l[0] === "bases.list"), false);
+  app2.done();
 });

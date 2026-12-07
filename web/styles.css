@@ -423,3 +423,8 @@ button:hover { border-color: var(--accent); }
 .settings-themes { display: flex; gap: 20px; }
 .settings-footer { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; text-align: center; }
 .help-note { margin: 14px 0 0; color: var(--muted); }
+.bases-reveal { margin-bottom: 8px; }
+.bases-row { display: flex; align-items: center; gap: 10px; margin: 4px 0; }
+.bases-row .bases-line { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bases-backup { padding-left: 18px; }
+.bases-sub { color: var(--muted); font-size: 12px; margin: 6px 0 2px; }

@@ -2,6 +2,8 @@
 import { openCustom, confirm } from "./modal.js";
 import { getPrefs, setPrefs } from "./prefs.js";
 import { buildDebugPanel, createShutdown } from "./help.js";
+import { buildBasesSection } from "./bases.js";
+import { showToast } from "./toast.js";
 
 export const AUTHOR = "XanterProject";
 
@@ -68,6 +70,11 @@ export function createSettings({ conn, store, overlayRoot = document.getElementB
         (v) => setPrefs({ randomGroupColor: v })));
       beh.appendChild(checkbox("settings-auto-convert", "Преобразовывать папку при переносе на поле", prefs.autoConvert,
         (v) => setPrefs({ autoConvert: v })));
+
+      const basesSec = section("Базы");
+      const bases = buildBasesSection({ conn, confirm, toast: (m) => showToast(m, overlayRoot, 6000, "error") });
+      basesSec.appendChild(bases.el);
+      bases.refresh();
 
       const svc = section("Сервис");
       debug = buildDebugPanel({ store, conn, onShutdown: () => shutdown(() => finish(true)) });

@@ -53,6 +53,9 @@ export function clampInterval(v) {
   return Math.min(120, Math.max(1, n));
 }
 
+export const RESET_TEXT = "Сбросить разметку (базу)? Копия будет сохранена.";
+export const UNAVAILABLE = "Недоступно"; // сервер без баз
+const RESET_DONE_TEXT = "Готово. " + RESET_TEXT;
 export const PLAN_CHANGED = "План изменился — проверьте ещё раз";
 export const PENDING_HINT = "Сначала продолжите или отмените прерванное применение";
 export const ABANDON_TEXT = "Прерванное применение будет отменено. Уже перенесённые файлы останутся на новых местах.";
@@ -399,12 +402,25 @@ export function createApply({ store, conn, toolbarEl, scanEl, overlayRoot = docu
       w.resolve(m);
     }
   });
+  // После успешного «Применить»: предложить начать с чистой разметки. Сервер без баз — тихо ничего.
+  async function offerReset() {
+    try {
+      await conn.send("bases.list"); // сервер без баз («Недоступно») — вопроса нет
+      if (!(await confirm(RESET_DONE_TEXT, { okLabel: "Сбросить", cancelLabel: "Остаться" }))) return;
+      await conn.send("bases.reset");
+    } catch (e) {
+      if (e && e.message !== UNAVAILABLE) toast(e.message || String(e));
+    }
+  }
   conn.on("apply_result", (m) => {
     const wasMine = mine;
     mine = false;
     pendingRun = null;
     end();
-    if (wasMine) reportDialog(m);
+    if (wasMine) {
+      const clean = !m.error && !(m.failed || []).length;
+      reportDialog(m).then(() => (clean ? offerReset() : null));
+    }
     else toast(m.error ? m.error : "Применение выполнено в другой вкладке", true);
   });
   conn.on("apply_progress", (m) => {

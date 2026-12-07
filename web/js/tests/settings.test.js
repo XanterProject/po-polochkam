@@ -49,7 +49,7 @@ test("settings: окно, панель «Отладка» запрашивает
   q(".help-debug-btn").click();
   assertEq(q(".help-debug").hidden, false);
   await until(() => nb(q(".help-debug-grid").textContent).includes("Версия схемы БД2"), "данные");
-  assertEq(t.log, ["debug.info"]);
+  assertEq(t.log, ["bases.list", "debug.info"]); // раздел «Базы» запрашивает список при открытии
   q(".help-debug-btn").click(); // свернуть
   assertEq(q(".help-debug").hidden, true);
   q(".settings-close").click();

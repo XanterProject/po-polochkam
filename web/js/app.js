@@ -106,6 +106,8 @@ conn.on("scan_progress", (m) => store.setScan({ running: m.running, scanned: m.s
 conn.on("close", () => {
   showFatal(everConnected ? "Соединение потеряно, переподключаюсь…" : "Не удалось подключиться к серверу");
 });
+// сервер сменил базу (сброс, переключение, откат): всё состояние страницы устарело
+conn.on("reload", () => location.reload());
 conn.on("fatal", (m) => showFatal("Ошибка: " + m.message));
 
 store.subscribe(() => {

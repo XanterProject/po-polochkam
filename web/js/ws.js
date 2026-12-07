@@ -1,7 +1,7 @@
 // Соединение с сервером: req/ack, подписки, автопереподключение 1→2→5 с.
 const DELAYS = [1000, 2000, 5000];
 // сообщения, которыми сервер отвечает на запрос с тем же req
-const ANSWERS = new Set(["ack", "error", "picked", "stat", "dirsize", "debug"]);
+const ANSWERS = new Set(["ack", "error", "picked", "stat", "dirsize", "debug", "bases"]);
 
 export function connect(opts = {}) {
   const url = opts.url || `ws://${location.host}/ws`;
