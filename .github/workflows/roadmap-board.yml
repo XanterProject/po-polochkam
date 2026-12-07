@@ -24,8 +24,11 @@ jobs:
     steps:
       - name: ВРЕМЕННО — диагностика токена
         run: |
-          echo "login:"; gh api user --jq .login || true
-          echo "scopes:"; gh api -i user 2>&1 | grep -i x-oauth-scopes || true
+          gh --version
+          echo "---user (raw, status $?):"
+          gh api user 2>&1 || echo "gh api user exit=$?"
+          echo "---project list:"
+          gh project list --owner XanterProject 2>&1 || echo "project list exit=$?"
       - name: Положить карточку в нужную колонку
         run: |
           set -e
