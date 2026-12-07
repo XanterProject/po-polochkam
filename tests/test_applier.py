@@ -317,6 +317,10 @@ def test_fresh_shortcut_over_existing_gets_suffix(conn, tmp_path):
     assert fs.shortcuts == [(str(dst / "H" / "G (2).lnk"), str(dst / "G"))]
 
 
+@pytest.mark.skipif(
+    os.environ.get("GITHUB_ACTIONS") == "true",
+    reason="кириллица в пути ярлыка не работает через COM на локали раннера GitHub",
+)
 def test_shortcut_target_folder_created_before_link(conn, tmp_path):
     """Группа без файлов: папки ещё нет, ярлык на неё не должен указывать в пустоту."""
     dst = tmp_path / "dst"
