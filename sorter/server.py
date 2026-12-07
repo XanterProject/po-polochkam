@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from . import VERSION, applier, db, scanner
 from . import shell as shell_module
 from .bases import BaseStore, validate_interval
+from .errors import ErrorLog
 from .planner import build_plan, plan_token
 from .state import DEFAULT_SETTINGS, State, ValidationError, chunks
 
@@ -88,6 +89,7 @@ class Hub:
             self.log_dir = os.path.join(bases.root, "logs")
         else:
             self.log_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)), "logs")
+        self.errors = ErrorLog()
         self.clients: set[WebSocket] = set()
         self.scan_running = False
         self.scanned = 0
@@ -311,6 +313,9 @@ class Hub:
             self.scan_running = False
             self.last_scan_finished = datetime.datetime.now().isoformat(timespec="seconds")
         await self.broadcast({"type": "scan_progress", "running": False, "scanned": self.scanned})
+        if result:
+            for path, reason in result.errors:
+                self.errors.add("скан", reason, path)
         if failure:
             await self.broadcast({"type": "error", "message": failure})
         if result and result.skipped_removals:
@@ -395,6 +400,8 @@ class Hub:
             msg.update(done=result.done, failed=result.failed, removed_dirs=result.removed_dirs,
                        moved=result.moved, moved_dirs=result.moved_dirs, links=result.links,
                        renamed=result.renamed)
+            for f in result.failed:
+                self.errors.add("применение", f.get("error") or "Ошибка операции", f.get("src"))
         if error:
             msg["error"] = error
         await self.broadcast(msg)
@@ -644,8 +651,10 @@ class Hub:
                     "type": "debug", "req": req, "schema_version": db.SCHEMA_VERSION, "version": VERSION,
                     "scan": {"running": self.scan_running, "scanned": self.scanned,
                              "last_finished": self.last_scan_finished},
-                    "applying": self.applying,
+                    "applying": self.applying, "log_dir": self.log_dir,
                     "pending_run": None if pend is None else {"run_id": pend[0], "remaining": pend[1]}})
+            if t == "debug.errors":
+                return await self.send(ws, {"type": "debug.errors", "req": req, "items": self.errors.items()})
             if t == "shell.dirsize.cancel":  # окно свойств закрыли: обход папки больше не нужен
                 self.cancel_dirsize(ws)
                 return await ack()
@@ -751,10 +760,13 @@ def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bo
     async def lifespan(app: FastAPI):
         hub.loop = asyncio.get_running_loop()
         hub.scan_event = asyncio.Event()
+        err_handler = hub.errors.handler()
+        logging.getLogger("sorter").addHandler(err_handler)
         task = asyncio.create_task(hub.scan_loop()) if start_scanner else None
         try:
             yield
         finally:
+            logging.getLogger("sorter").removeHandler(err_handler)
             if task:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

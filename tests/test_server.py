@@ -2001,3 +2001,34 @@ def test_interval_restored_when_base_fields_fail_after_write(make_bclient, store
             assert store.app_settings()["scan_interval_min"] == 10
         finally:
             ws.__exit__(None, None, None)
+
+
+def test_debug_errors_ws_after_scan(make_client, monkeypatch, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x", encoding="utf-8")
+    real_scan = scanner.scan
+
+    def fake_scan(conn, sources, dest, progress=lambda n: None):
+        r = real_scan(conn, sources, dest, progress)
+        r.errors.append((str(src / "bad"), "Отказано в доступе"))
+        return r
+
+    monkeypatch.setattr(scanner, "scan", fake_scan)
+    with make_client(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            set_paths(ws, 1, sources=[str(src)])
+            snap = recv_type(ws, "snapshot")
+            while not snap["files"]:
+                ws.send_json({"type": "scan.now"})
+                snap = recv_type(ws, "snapshot")
+            ws.send_json({"type": "debug.errors", "req": 5})
+            m = recv_type(ws, "debug.errors")
+            assert m["req"] == 5
+            it = [x for x in m["items"] if x["source"] == "скан"]
+            assert it and it[0]["path"].endswith("bad") and "Отказано" in it[0]["message"]
+            ws.send_json({"type": "debug.info", "req": 6})
+            assert recv_type(ws, "debug")["log_dir"]
+        finally:
+            ws.__exit__(None, None, None)
