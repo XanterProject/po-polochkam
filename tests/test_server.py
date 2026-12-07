@@ -1442,3 +1442,410 @@ def test_debug_info_has_version(make_client):
             assert recv_type(ws, "debug")["version"] == VERSION
         finally:
             ws.__exit__(None, None, None)
+
+
+# ---------- итерация 4: базы ----------
+
+import json as _json
+import sqlite3 as _sqlite3
+
+from sorter.bases import BaseStore
+from sorter.state import State
+
+BUSY_PENDING = "Сначала завершите или отмените незавершённое применение"
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = main_module.prepare_store(str(tmp_path / "FS"))
+    return s
+
+
+@pytest.fixture
+def make_bclient(store, web_dir, shell):
+    def _make(start_scanner=False):
+        app = create_app(store.db_path(), web_dir, shell=shell, start_scanner=start_scanner, bases=store)
+        return TestClient(app, headers={"origin": ORIGIN})
+
+    return _make
+
+
+def _ask(ws, msg):
+    """Шлёт запрос и возвращает ответ на него (ack / error / ответ с тем же req)."""
+    ws.send_json(msg)
+    for _ in range(50):
+        m = ws.receive_json()
+        if m.get("req") == msg["req"]:
+            return m
+    raise AssertionError(f"нет ответа на {msg}")
+
+
+def _user_groups(snap):
+    return sorted(g["name"] for g in snap["groups"] if g["kind"] != "trash")
+
+
+def _make_group(ws, name, req):
+    assert _ask(ws, {"type": "group.create", "req": req, "parent_id": None, "name": name, "x": 0, "y": 0})["type"] == "ack"
+
+
+def test_bases_list_ws(make_bclient, store):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            m = _ask(ws, {"type": "bases.list", "req": 1})
+            assert m["type"] == "bases"
+            assert m["current"]["id"] == store.current_id()
+            assert m["versions"] == []
+            assert "backups" in m["current"]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_log_dir_is_root_logs(make_bclient, store):
+    with make_bclient() as c:
+        assert c.app.state.hub.log_dir == os.path.join(store.root, "logs")
+
+
+def test_bases_reveal_ws(make_bclient, store, shell):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            assert _ask(ws, {"type": "bases.reveal", "req": 1})["type"] == "ack"
+            assert shell.calls[-1] == ("reveal", store.bases_dir())
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_reset_reload_broadcast(make_bclient, store, tmp_path):
+    old_id = store.current_id()
+    with make_bclient() as c:
+        a, _ = connect(c)
+        b, _ = connect(c)
+        try:
+            _make_group(a, "Х", 1)
+            set_paths(a, 2, sources=[str(tmp_path / "s")], destination=str(tmp_path / "d"))
+            assert _ask(a, {"type": "bases.reset", "req": 3})["type"] == "ack"
+            recv_type(a, "reload")
+            recv_type(b, "reload")
+        finally:
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+        assert store.current_id() != old_id
+        hub = c.app.state.hub
+        assert hub.db_path == store.db_path()
+        ws, snap = connect(c)
+        try:
+            assert _user_groups(snap) == []
+            assert snap["files"] == []
+            assert snap["settings"]["sources"] == [] and snap["settings"]["destination"] is None
+            m = _ask(ws, {"type": "bases.list", "req": 4})
+            assert [v["id"] for v in m["versions"]] == [old_id]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_switch_ws(make_bclient, store):
+    first = store.current_id()
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            _make_group(ws, "А", 1)
+            assert _ask(ws, {"type": "bases.reset", "req": 2})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        second = store.current_id()
+        ws, snap = connect(c)
+        try:
+            assert _user_groups(snap) == []
+            assert _ask(ws, {"type": "bases.switch", "req": 3, "id": first})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        assert store.current_id() == first
+        assert c.app.state.hub.db_path == store.db_path(first)
+        ws, snap = connect(c)
+        try:
+            assert _user_groups(snap) == ["А"]
+            m = _ask(ws, {"type": "bases.list", "req": 4})
+            assert [v["id"] for v in m["versions"]] == [second]
+            assert _ask(ws, {"type": "bases.switch", "req": 5, "id": "nope"})["message"] == "Версия базы не найдена"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def _backup_groups(store, name):
+    c = _sqlite3.connect(os.path.join(store.bases_dir(), store.current_id(), "backups", name))
+    try:
+        return sorted(r[0] for r in c.execute("SELECT name FROM groups WHERE kind='user'"))
+    finally:
+        c.close()
+
+
+def test_bases_restore_ws(make_bclient, store):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            _make_group(ws, "А", 1)
+            name = os.path.basename(store.backup_now(store.current_id()))
+            _make_group(ws, "Б", 2)
+            before = {b["file"] for b in _ask(ws, {"type": "bases.list", "req": 3})["current"]["backups"]}
+            assert _ask(ws, {"type": "bases.restore", "req": 4, "file": name})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        ws, snap = connect(c)
+        try:
+            assert _user_groups(snap) == ["А"]
+            after = {b["file"] for b in _ask(ws, {"type": "bases.list", "req": 5})["current"]["backups"]}
+            new = after - before
+            assert len(new) == 1  # перед откатом сохранено текущее состояние
+            assert _backup_groups(store, new.pop()) == ["А", "Б"]
+            assert _ask(ws, {"type": "bases.restore", "req": 6, "file": "state-x.db"})["message"] == "Копия не найдена"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_refused_while_scanning(make_bclient, store, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*a, **k):
+        started.set()
+        release.wait(10)
+        return scanner.ScanResult()
+
+    monkeypatch.setattr(scanner, "scan", slow)
+    cur = store.current_id()
+    with make_bclient(start_scanner=True) as c:
+        ws, _ = connect(c)
+        try:
+            assert started.wait(10)
+            assert _ask(ws, {"type": "bases.reset", "req": 1})["message"] == "Идёт сканирование, подождите"
+            assert _ask(ws, {"type": "bases.list", "req": 2})["type"] == "bases"  # список не ждёт скан
+        finally:
+            release.set()
+            ws.__exit__(None, None, None)
+    assert store.current_id() == cur and store.listing()["versions"] == []
+
+
+def test_bases_refused_while_applying(make_bclient, store, monkeypatch, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    real = applier.execute
+
+    def slow_execute(*a, **k):
+        started.set()
+        release.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(applier, "execute", slow_execute)
+    store.new_base()
+    store.switch(store.listing()["versions"][0]["id"])
+    cur = store.current_id()
+    with make_bclient() as c:
+        a, _ = connect(c)
+        b, _ = connect(c)
+        try:
+            set_paths(a, 1, destination=str(tmp_path / "dest"))
+            a.send_json({"type": "apply.run", "req": 2, "token": preview_token(a)})
+            assert started.wait(10)
+            other = store.listing()["versions"][0]["id"]
+            for i, msg in enumerate(({"type": "bases.reset"}, {"type": "bases.switch", "id": other},
+                                     {"type": "bases.restore", "file": "state-20260101-000000.db"}), start=10):
+                assert _ask(b, {**msg, "req": i})["message"] == "Идёт применение"
+            release.set()
+            recv_type(a, "apply_result")
+        finally:
+            release.set()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+    assert store.current_id() == cur
+
+
+def test_bases_refused_while_pending_run(make_bclient, store, tmp_path):
+    conn = db.connect(store.db_path())
+    applier.start_run(conn, Plan(ops=[Op("rmdir", None, str(tmp_path / "nope"))]))
+    conn.close()
+    cur = store.current_id()
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            assert _ask(ws, {"type": "bases.reset", "req": 1})["message"] == BUSY_PENDING
+        finally:
+            ws.__exit__(None, None, None)
+    assert store.current_id() == cur
+
+
+def test_bases_refused_while_expanding(make_bclient, store):
+    cur = store.current_id()
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            c.app.state.hub.expand_tasks["x"] = {object()}
+            assert _ask(ws, {"type": "bases.reset", "req": 1})["message"] == "Идёт сканирование, подождите"
+            c.app.state.hub.expand_tasks.clear()
+        finally:
+            ws.__exit__(None, None, None)
+    assert store.current_id() == cur
+
+
+def test_bases_switch_failure_keeps_current(make_bclient, store, monkeypatch):
+    first = store.current_id()
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            assert _ask(ws, {"type": "bases.reset", "req": 1})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        second = store.current_id()
+        ws, _ = connect(c)
+        try:
+            _make_group(ws, "Вторая", 2)
+            bad = store.db_path(first)
+            real = db.connect
+
+            def flaky(path, *a, **k):
+                if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(bad)):
+                    raise _sqlite3.DatabaseError("file is not a database")
+                return real(path, *a, **k)
+
+            monkeypatch.setattr(db, "connect", flaky)
+            m = _ask(ws, {"type": "bases.switch", "req": 3, "id": first})
+            assert m["type"] == "error" and "file is not a database" in m["message"]
+            assert store.current_id() == second
+            hub = c.app.state.hub
+            assert hub.db_path == store.db_path(second)
+            assert _user_groups(hub.snapshot_msg()) == ["Вторая"]
+            _make_group(ws, "Ещё", 4)  # соединение рабочее
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_bases_restore_failure_keeps_current_content(make_bclient, store, monkeypatch):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            _make_group(ws, "А", 1)
+            name = os.path.basename(store.backup_now(store.current_id()))
+            _make_group(ws, "Б", 2)
+            real = db.connect
+            fails = {"n": 1}
+
+            def flaky(path, *a, **k):
+                if fails["n"]:
+                    fails["n"] -= 1
+                    raise _sqlite3.DatabaseError("сбой открытия")
+                return real(path, *a, **k)
+
+            monkeypatch.setattr(db, "connect", flaky)
+            m = _ask(ws, {"type": "bases.restore", "req": 3, "file": name})
+            assert m["type"] == "error" and "сбой открытия" in m["message"]
+            assert _user_groups(c.app.state.hub.snapshot_msg()) == ["А", "Б"]
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_interval_global_across_reset(make_bclient, store):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            ws.send_json({"type": "settings.set", "req": 1, "scan_interval_min": 7})
+            assert recv_type(ws, "patch")["settings"]["scan_interval_min"] == 7
+            with open(os.path.join(store.root, "app.json"), encoding="utf-8") as f:
+                assert _json.load(f)["scan_interval_min"] == 7
+            assert _ask(ws, {"type": "settings.set", "req": 2, "scan_interval_min": 0})["type"] == "error"
+            assert _ask(ws, {"type": "bases.reset", "req": 3})["type"] == "ack"
+            recv_type(ws, "reload")
+        finally:
+            ws.__exit__(None, None, None)
+        ws, snap = connect(c)
+        try:
+            assert snap["settings"]["scan_interval_min"] == 7
+            assert c.app.state.hub.scan_interval_min() == 7
+        finally:
+            ws.__exit__(None, None, None)
+    # в саму базу интервал не пишется
+    conn = db.connect(store.db_path())
+    try:
+        assert State(conn).get_settings()["scan_interval_min"] == 10
+    finally:
+        conn.close()
+
+
+def test_interval_mixed_with_invalid_field_writes_nothing(make_bclient, store):
+    with make_bclient() as c:
+        ws, _ = connect(c)
+        try:
+            m = _ask(ws, {"type": "settings.set", "req": 1, "scan_interval_min": 5, "theme": "purple"})
+            assert m["type"] == "error"
+            assert store.app_settings()["scan_interval_min"] == 10
+            m = _ask(ws, {"type": "settings.set", "req": 2, "scan_interval_min": "x", "theme": "light"})
+            assert m["type"] == "error"
+            assert c.app.state.hub.state.get_settings()["theme"] == "dark"
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_create_app_without_bases_unchanged(make_client):
+    with make_client() as c:
+        ws, _ = connect(c)
+        try:
+            for i, t in enumerate(("bases.list", "bases.reset", "bases.switch", "bases.restore", "bases.reveal")):
+                assert _ask(ws, {"type": t, "req": i, "id": "x", "file": "x"})["message"] == "Недоступно"
+            ws.send_json({"type": "settings.set", "req": 9, "scan_interval_min": 4})
+            assert recv_type(ws, "patch")["settings"]["scan_interval_min"] == 4
+            assert c.app.state.hub.state.get_settings()["scan_interval_min"] == 4
+            assert c.app.state.hub.scan_interval_min() == 4
+        finally:
+            ws.__exit__(None, None, None)
+
+
+def test_main_adopts_and_backs_up(tmp_path):
+    root = tmp_path / "FileSorter"
+    root.mkdir()
+    legacy = db.connect(str(root / "state.db"))
+    st = State(legacy)
+    st.create_group("Старая", None)
+    st.set_settings(scan_interval_min=3)
+    legacy.close()
+    store = main_module.prepare_store(str(root))
+    assert isinstance(store, BaseStore)
+    assert not (root / "state.db").exists()
+    conn = db.connect(store.db_path())
+    try:
+        assert [g["name"] for g in State(conn).group_dicts() if g["kind"] == "user"] == ["Старая"]
+    finally:
+        conn.close()
+    assert len(store.listing()["current"]["backups"]) == 1
+    assert _json.loads((root / "app.json").read_text(encoding="utf-8")) == {"scan_interval_min": 3}
+    # повторная подготовка без изменений не плодит копий
+    main_module.prepare_store(str(root))
+    assert len(store.listing()["current"]["backups"]) == 1
+
+
+def test_main_adoption_failure_shown_in_box(monkeypatch, tmp_path):
+    old, hook = _isolate_logging(monkeypatch, tmp_path)
+    port = _free_port()
+    monkeypatch.setattr(main_module, "PORT", port)
+    monkeypatch.setattr(main_module, "URL", f"http://127.0.0.1:{port}/")
+
+    def boom(root):
+        raise RuntimeError("Не удалось перенести базу")
+
+    monkeypatch.setattr(main_module, "prepare_store", boom)
+    boxes = []
+    monkeypatch.setattr(main_module, "_message_box", lambda t, ti: boxes.append(t))
+    try:
+        assert main_module.main() == 1
+    finally:
+        _restore_logging(old, hook)
+    assert len(boxes) == 1 and "Не удалось перенести базу" in boxes[0]
+
+
+def test_main_running_instance_skips_store(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(main_module, "running_instance", lambda: True)
+    monkeypatch.setattr(main_module.webbrowser, "open", lambda *a: None)
+    monkeypatch.setattr(main_module, "prepare_store", lambda root: pytest.fail("store prepared"))
+    assert main_module.main() == 0
+    assert not (tmp_path / "FileSorter").exists()

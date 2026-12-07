@@ -10,6 +10,8 @@ import webbrowser
 
 import uvicorn
 
+from . import db
+from .bases import BaseStore
 from .server import create_app
 
 HOST = "127.0.0.1"
@@ -17,11 +19,22 @@ PORT = 8765
 URL = f"http://{HOST}:{PORT}/"
 
 
-def db_path() -> str:
+def data_root() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, "FileSorter")
     os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, "state.db")
+    return folder
+
+
+def prepare_store(root: str) -> BaseStore:
+    """Хранилище баз перед стартом сервера: переезд со старой раскладки, открытие
+    текущей базы (миграции схемы), общие настройки программы, бэкап при запуске."""
+    store = BaseStore(root)
+    store.adopt_legacy()
+    db.connect(store.db_path()).close()
+    store.app_settings()  # первый запуск: интервал берётся из текущей базы
+    store.startup_backup()
+    return store
 
 
 def web_dir() -> str:
@@ -112,7 +125,8 @@ def main() -> int:
     logging.getLogger("uvicorn.error").addHandler(last)
     code = None
     try:
-        app = create_app(db_path(), web_dir(), port=PORT)
+        store = prepare_store(data_root())
+        app = create_app(store.db_path(), web_dir(), port=PORT, bases=store)
         server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, log_config=None,
                                                log_level="warning"))
         app.state.request_shutdown = lambda: setattr(server, "should_exit", True)

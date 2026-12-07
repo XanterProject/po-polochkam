@@ -7,6 +7,7 @@ import datetime
 import logging
 import ntpath
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -17,8 +18,9 @@ from fastapi.staticfiles import StaticFiles
 
 from . import VERSION, applier, db, scanner
 from . import shell as shell_module
+from .bases import BaseStore, _validate_interval
 from .planner import build_plan, plan_token
-from .state import State, ValidationError, chunks
+from .state import DEFAULT_SETTINGS, State, ValidationError, chunks
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +30,8 @@ NOT_FOUND = "Объект не найден"
 PLAN_CHANGED = "План изменился — проверьте ещё раз"
 NO_TOKEN = "Не указан токен плана: сначала выполните предпросмотр"
 PENDING_RUN = "Сначала продолжите или отмените прерванное применение"
+PENDING_RUN_BASES = "Сначала завершите или отмените незавершённое применение"
+UNAVAILABLE = "Недоступно"
 SRC_IN_DEST = "Источник не может находиться внутри папки назначения"
 SCAN_BRAKE = ("Сканирование пропустило удаление {n} меток: слишком много файлов пропало сразу. "
               "Проверьте доступность шары.")
@@ -74,12 +78,16 @@ class Hub:
     event loop (обработчики коротки и синхронны, поэтому сериализованы самим loop);
     сканирование и применение работают в потоках на СВОИХ соединениях (WAL)."""
 
-    def __init__(self, db_path: str, shell):
+    def __init__(self, db_path: str, shell, bases: BaseStore | None = None):
         self.db_path = db_path
         self.shell = shell
+        self.bases = bases
         self.conn = db.connect(db_path)
         self.state = State(self.conn)
-        self.log_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)), "logs")
+        if bases is not None:
+            self.log_dir = os.path.join(bases.root, "logs")
+        else:
+            self.log_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)), "logs")
         self.clients: set[WebSocket] = set()
         self.scan_running = False
         self.scanned = 0
@@ -93,10 +101,129 @@ class Hub:
         self.app = None
         self.loop: asyncio.AbstractEventLoop | None = None
 
+    # ---------- настройки и смена базы ----------
+
+    def settings(self) -> dict:
+        """Настройки текущей базы; интервал скана при хранилище баз — общий (app.json)."""
+        out = self.state.get_settings()
+        if self.bases is not None:
+            out["scan_interval_min"] = self.bases.app_settings()["scan_interval_min"]
+        return out
+
+    def scan_interval_min(self) -> int:
+        return self.settings()["scan_interval_min"]
+
+    def switch_db(self, path: str) -> None:
+        """Закрыть соединение с текущей базой и открыть другую (с миграциями).
+        Потоки скана/применения/раскрытия открывают свои соединения по self.db_path."""
+        try:
+            self.conn.close()
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось закрыть базу")
+        self.conn = db.connect(path)
+        self.state = State(self.conn)
+        self.db_path = path
+
+    def _bases_busy(self) -> str | None:
+        if self.applying:
+            return BUSY_APPLY
+        if self.scan_running or any(self.expand_tasks.values()):
+            return BUSY_SCAN
+        if applier.pending_run(self.conn) is not None:
+            return PENDING_RUN_BASES
+        return None
+
+    def _reopen_after_failure(self, path: str) -> None:
+        try:
+            self.switch_db(path)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось вернуть базу %s", path)
+            raise
+
+    def _base_change(self, t: str, m: dict) -> None:
+        """bases.reset / bases.switch / bases.restore. Вызывается под db_lock, когда
+        ничего не идёт; синхронно — другие обработчики не видят полусменённую базу.
+        Бросает ValidationError / прочие исключения; при сбое возвращается прежняя база."""
+        store = self.bases
+        assert store is not None
+        old_id, old_path = store.current_id(), self.db_path
+        if t == "bases.restore":
+            file = m["file"]
+            store.check_backup(file)
+            pre = os.path.basename(store.backup_now(old_id))
+            self.conn.close()
+            try:
+                store.restore(file, old_path)
+                self.switch_db(old_path)
+            except BaseException:
+                log.exception("Откат на копию %s не удался", file)
+                try:  # вернуть состояние до отката
+                    store.restore(pre, old_path)
+                finally:
+                    self._reopen_after_failure(old_path)
+                raise
+            return
+        if t == "bases.reset":
+            new_id = store.new_base()
+        else:
+            new_id = m["id"]
+            store.switch(new_id)
+        try:
+            self.switch_db(store.db_path(new_id))
+        except BaseException:
+            log.exception("Не удалось открыть базу %s", new_id)
+            store.switch(old_id)
+            if t == "bases.reset":  # пустая база, которую не удалось открыть, не нужна
+                shutil.rmtree(os.path.dirname(store.db_path(new_id)), ignore_errors=True)
+            self._reopen_after_failure(old_path)
+            raise
+
+    async def handle_bases(self, ws, t: str, m: dict, req) -> None:
+        async def err(text: str):
+            await self.send(ws, {"type": "error", "req": req, "message": text})
+
+        store = self.bases
+        if store is None:
+            return await err(UNAVAILABLE)
+        if t == "bases.list":
+            # без db_lock: иначе список ждал бы конца скана. Чтение только на чтение и
+            # синхронно в потоке loop — смена базы (тоже синхронная) не вклинится.
+            return await self.send(ws, {"type": "bases", "req": req, **store.listing()})
+        if t == "bases.reveal":
+            try:
+                await asyncio.to_thread(self.shell.reveal, store.bases_dir())
+            except Exception as e:  # noqa: BLE001
+                return await err(f"Не удалось выполнить действие: {e}")
+            return await self.send(ws, {"type": "ack", "req": req})
+        if t not in ("bases.reset", "bases.switch", "bases.restore"):
+            raise KeyError(t)
+        if t == "bases.switch" and not isinstance(m["id"], str):
+            raise ValidationError("Версия базы не найдена")
+        if t == "bases.restore":
+            m["file"]  # noqa: B018 — нет поля: «Не хватает поля»
+        busy = self._bases_busy()
+        if busy:
+            return await err(busy)
+        async with self.db_lock:
+            busy = self._bases_busy()
+            if busy:
+                return await err(busy)
+            try:
+                self._base_change(t, m)
+            except (ValidationError, KeyError):
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.exception("Смена базы не удалась (%s)", t)
+                return await err(f"Не удалось сменить базу: {e}")
+        await self.send(ws, {"type": "ack", "req": req})
+        await self.broadcast({"type": "reload"})
+        self.request_scan()
+
     # ---------- рассылка ----------
 
     def snapshot_msg(self) -> dict:
         snap = self.state.snapshot()
+        snap["settings"] = self.settings()
         snap["scan"] = {"running": self.scan_running, "scanned": self.scanned}
         snap["version"] = VERSION
         return {"type": "snapshot", **snap}
@@ -128,6 +255,7 @@ class Hub:
             return
         settings = self.state.get_settings()
         sources, dest = settings["sources"], settings["destination"]
+        db_path = self.db_path
         self.scan_running, self.scanned = True, 0
         await self.broadcast({"type": "scan_progress", "running": True, "scanned": 0})
 
@@ -136,7 +264,7 @@ class Hub:
             self.broadcast_threadsafe({"type": "scan_progress", "running": True, "scanned": n})
 
         def work():
-            conn = db.connect(self.db_path)
+            conn = db.connect(db_path)
             try:
                 return scanner.scan(conn, sources, dest, progress)
             finally:
@@ -169,7 +297,11 @@ class Hub:
                 await self.run_scan()
             except Exception:  # noqa: BLE001
                 log.exception("Ошибка цикла сканирования")
-            minutes = self.state.get_settings()["scan_interval_min"]
+            try:
+                minutes = self.scan_interval_min()
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось прочитать интервал сканирования")
+                minutes = DEFAULT_SETTINGS["scan_interval_min"]
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.scan_event.wait(), timeout=minutes * 60)
 
@@ -409,6 +541,10 @@ class Hub:
                 # Скан уже обходит старые пути: смена сейчас вернула бы записи
                 # убранного источника (они вставились бы заново как новые).
                 raise ValidationError(BUSY_SCAN)
+            app_fields = {}
+            if self.bases is not None and "scan_interval_min" in fields:
+                app_fields["scan_interval_min"] = fields.pop("scan_interval_min")
+                _validate_interval(app_fields["scan_interval_min"])
             cur = s.get_settings()
             srcs = fields.get("sources", cur["sources"])
             dest = fields.get("destination", cur["destination"])
@@ -417,10 +553,12 @@ class Hub:
             ):
                 raise ValidationError(SRC_IN_DEST)
             new = s.set_settings(**fields)
+            if app_fields:
+                self.bases.set_app_settings(**app_fields)
             dropped = self._drop_removed_sources(cur["sources"], new["sources"], new["destination"])
-            if {"sources", "destination", "scan_interval_min"} & set(fields):
+            if {"sources", "destination", "scan_interval_min"} & (set(fields) | set(app_fields)):
                 self.request_scan()  # смена путей — скан; смена интервала — будит цикл
-            return P(remove={"files": dropped}, settings=new)
+            return P(remove={"files": dropped}, settings=self.settings())
         raise KeyError(t)
 
     # ---------- обработка сообщения ----------
@@ -474,6 +612,8 @@ class Hub:
             if t == "shell.dirsize.cancel":  # окно свойств закрыли: обход папки больше не нужен
                 self.cancel_dirsize(ws)
                 return await ack()
+            if isinstance(t, str) and t.startswith("bases."):
+                return await self.handle_bases(ws, t, m, req)
             if t == "tree.expand":
                 if self.applying:
                     return await err(BUSY_APPLY)
@@ -564,8 +704,8 @@ class Hub:
 
 
 def create_app(db_path: str, web_dir: str, shell=shell_module, start_scanner: bool = True,
-               port: int = DEFAULT_PORT) -> FastAPI:
-    hub = Hub(db_path, shell)
+               port: int = DEFAULT_PORT, bases: BaseStore | None = None) -> FastAPI:
+    hub = Hub(db_path, shell, bases)
     # WebSocket управляет файлами: подключаться может только страница, отданная этим
     # сервером. Без проверки Origin любой открытый в браузере сайт мог бы слать команды.
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
